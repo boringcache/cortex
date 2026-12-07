@@ -89,14 +89,14 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ~/.cache/cortex/bazel-repository
-        key: bazel-repository-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*', 'Cargo*.lock',
-          'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+        key: cortex-pilot-bazel-repository-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*',
+          'Cargo*.lock', 'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
     - name: Restore Bazel disk cache
       id: bazel-disk-cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       env:
-        CACHE_PREFIX: bazel-disk-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', '.bazelrc', 'rust-toolchain.toml',
-          'MODULE.bazel*', 'Cargo*.lock', 'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+        CACHE_PREFIX: cortex-pilot-bazel-disk-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', '.bazelrc',
+          'rust-toolchain.toml', 'MODULE.bazel*', 'Cargo*.lock', 'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
       with:
         path: ~/.cache/cortex/bazel-disk
         key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
@@ -372,8 +372,8 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ~/.cache/cortex/bazel-repository
-        key: bazel-repository-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*', 'Cargo*.lock',
-          'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+        key: cortex-pilot-bazel-repository-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*',
+          'Cargo*.lock', 'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
     - name: Verify Bazel lockfiles (read-only)
       id: lockfiles
       shell: bash
@@ -396,6 +396,10 @@ jobs:
         save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
         fail-on-cache-error: 'true'
         diagnostics: summary
+    - name: Run Bazel test suite
+      id: bazel-tests
+      run: bazel test //... --lockfile_mode=update --nocache_test_results --test_output=errors --disk_cache= --profile=pilot-bazel-profile.gz
+        --build_event_json_file=pilot-bazel-events.json
     - name: Retain Bazel diagnostics
       if: ${{ !cancelled() }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
