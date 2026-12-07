@@ -1,0 +1,17 @@
+name: CodeQL Config
+
+disable-default-queries: false
+queries:
+  - uses: security-and-quality
+
+# Explicitly analyze Rust only — override GitHub's auto-detection
+languages:
+  - rust
+
+paths-ignore:
+  - '**/tests/**'
+  - '**/test/**'
+  - '**/benches/**'
+  - '**/examples/**'
+  - 'dev/**'
+

@@ -1,0 +1,243 @@
+<script lang="ts" setup>
+/**
+ * ProvidersView — catalog of all supported providers.
+ *
+ * Replaces the legacy two-tab list/quotes layout. The "Quotes" tab
+ * moves to its own dedicated route (`/providers/quota` → Phase 6),
+ * keeping this view focused on provider discovery + connection setup.
+ *
+ * Renders a search + category filter at the top, then 7 sections
+ * (Compatible / OAuth / IDE / API Key / Free / Local / Other) populated
+ * from `useProviderCatalog`. Click
+ * "Add" on a card to open the AddProviderDialog pre-scoped to that
+ * provider kind. Click the card body to drill into the per-kind
+ * details view at `/providers/:kind`.
+ */
+
+import {SearchX} from "@lucide/vue";
+import {computed, onMounted, onScopeDispose, ref} from "vue";
+import {useI18n} from "vue-i18n";
+import AddProviderDialog from "@/components/AddProviderDialog.vue";
+import CodexAccountsDialog from "@/components/CodexAccountsDialog.vue";
+import CompatibleConnectionsSection from "@/components/CompatibleConnectionsSection.vue";
+import EmptyState from "@/components/EmptyState.vue";
+import ErrorBanner from "@/components/ErrorBanner.vue";
+import LoadingState from "@/components/LoadingState.vue";
+import PageHeader from "@/components/PageHeader.vue";
+import ProviderCatalogFilter, {type CategoryFilter,} from "@/components/ProviderCatalogFilter.vue";
+import ProviderCategorySection from "@/components/ProviderCategorySection.vue";
+import {Button} from "@/components/ui/button";
+import {useAvailableModels} from "@/composables/useAvailableModels";
+import {useProviderCatalog} from "@/composables/useProviderCatalog";
+import {useProviders} from "@/composables/useProviders";
+import {CATEGORIES, type ProviderKind} from "@/config/providerCatalog";
+import {type CodexAccountsResponse, useApi} from "@/lib/api";
+
+const {t} = useI18n();
+const api = useApi();
+
+const {providers, update, test, fetch, loading, error} = useProviders();
+const {fetch: fetchModels} = useAvailableModels();
+const {
+  items,
+  byCategory,
+  fetch: fetchDescriptors,
+  loading: descriptorsLoading,
+  error: descriptorsError
+} = useProviderCatalog();
+
+const searchQuery = ref("");
+const activeCategory = ref<CategoryFilter>("all");
+const codexAccounts = ref<CodexAccountsResponse | null>(null);
+const codexAccountsLoading = ref(true);
+const codexAccountsError = ref(false);
+let codexAccountsRequestId = 0;
+let codexAccountsController: AbortController | undefined;
+
+async function fetchCodexAccounts() {
+  codexAccountsController?.abort();
+  const controller = new AbortController();
+  codexAccountsController = controller;
+  const requestId = ++codexAccountsRequestId;
+  codexAccountsLoading.value = true;
+  codexAccountsError.value = false;
+
+  try {
+    const result = await api.getCodexAccounts(controller.signal);
+    if (controller.signal.aborted || requestId !== codexAccountsRequestId) return;
+    codexAccounts.value = result;
+    codexAccountsLoading.value = false;
+  } catch {
+    if (!controller.signal.aborted && requestId === codexAccountsRequestId) {
+      codexAccounts.value = null;
+      codexAccountsLoading.value = false;
+      codexAccountsError.value = true;
+    }
+  }
+}
+
+function onCodexLinked(result: CodexAccountsResponse) {
+  codexAccountsRequestId++;
+  codexAccountsController?.abort();
+  codexAccountsController = undefined;
+  codexAccounts.value = result;
+  codexAccountsLoading.value = false;
+  codexAccountsError.value = false;
+}
+
+onScopeDispose(() => codexAccountsController?.abort());
+
+onMounted(() => {
+  void fetch();
+  void fetchModels();
+  void fetchDescriptors();
+  void fetchCodexAccounts();
+});
+
+const filteredByCategory = computed(() => {
+  const query = searchQuery.value.trim().toLowerCase();
+  const matches = (kind: ProviderKind, displayNameKey: string) =>
+    query === "" ||
+    kind.toLowerCase().includes(query) ||
+    displayNameKey.toLowerCase().includes(query);
+  return CATEGORIES.map((category) => ({
+    category,
+    items: byCategory(category.kind).value.filter((item) =>
+      matches(item.kind, item.displayNameKey),
+    ),
+  }));
+});
+
+const compatibleConnections = computed(() => {
+  const query = searchQuery.value.trim().toLowerCase();
+  return providers.value.filter((connection) =>
+    ["openai-compatible", "anthropic-compatible"].includes(connection.providerKind) &&
+    (query === "" || connection.name.toLowerCase().includes(query) || connection.providerKind.includes(query)),
+  );
+});
+
+const showCompatible = computed(() =>
+  (activeCategory.value === "all" || activeCategory.value === "compatible") &&
+  (searchQuery.value.trim() === "" || compatibleConnections.value.length > 0),
+);
+
+const totalMatches = computed(() =>
+  visibleSections.value.reduce((sum, entry) => sum + entry.items.length, 0) +
+  (showCompatible.value ? compatibleConnections.value.length : 0),
+);
+
+const isFiltering = computed(
+  () => searchQuery.value.trim() !== "" || activeCategory.value !== "all",
+);
+
+const visibleSections = computed(() => {
+  if (activeCategory.value === "all") {
+    return filteredByCategory.value.filter((entry) => entry.category.kind !== "compatible");
+  }
+  return filteredByCategory.value.filter(
+    (entry) => entry.category.kind === activeCategory.value && entry.category.kind !== "compatible",
+  );
+});
+
+// AddProviderDialog state
+const addDialogOpen = ref(false);
+const addDialogKind = ref<ProviderKind | undefined>(undefined);
+
+const codexDialogOpen = ref(false);
+
+function openAddDialog(kind: ProviderKind) {
+  if (kind === "openai-codex") {
+    codexDialogOpen.value = true;
+    return;
+  }
+  addDialogKind.value = kind;
+  addDialogOpen.value = true;
+}
+
+function onSaved() {
+  addDialogOpen.value = false;
+  void fetch();
+}
+
+function onDeleted() {
+  addDialogOpen.value = false;
+  void fetch();
+}
+</script>
+
+<template>
+  <div class="space-y-6">
+    <PageHeader
+      :description="t('providers.catalog.subtitle')"
+      :title="t('providers.catalog.title')"
+    />
+
+    <ErrorBanner v-if="error" :message="error" @retry="fetch"/>
+    <ErrorBanner
+      v-if="codexAccountsError"
+      :message="t('providers.codex.error')"
+      @retry="fetchCodexAccounts"
+    />
+
+    <ProviderCatalogFilter
+      v-model:active-category="activeCategory"
+      v-model:search-query="searchQuery"
+    />
+
+    <LoadingState v-if="(descriptorsLoading || loading) && items.length === 0"/>
+    <template v-else>
+      <ErrorBanner v-if="descriptorsError" :message="descriptorsError" @retry="fetchDescriptors"/>
+
+      <CompatibleConnectionsSection
+        v-if="showCompatible"
+        :providers="compatibleConnections"
+        :refresh="fetch"
+        :test="test"
+        :update="update"
+        @add="openAddDialog"
+      />
+
+      <ProviderCategorySection
+        v-for="entry in visibleSections"
+        :key="entry.category.kind"
+        :category="entry.category"
+        :codex-accounts="codexAccounts"
+        :codex-accounts-loading="codexAccountsLoading"
+        :items="entry.items"
+        @add="openAddDialog"
+      />
+
+      <EmptyState
+        v-if="totalMatches === 0 && !descriptorsError"
+        :description="t('providers.catalog.noResults')"
+        :icon="SearchX"
+        :title="t('common.noResults')"
+      >
+        <template #actions>
+          <Button
+            v-if="isFiltering"
+            size="sm"
+            variant="outline"
+            @click="searchQuery = ''; activeCategory = 'all'"
+          >
+            {{ t('providers.catalog.filterAll') }}
+          </Button>
+        </template>
+      </EmptyState>
+    </template>
+
+    <CodexAccountsDialog
+      v-model:open="codexDialogOpen"
+      @accounts-updated="onCodexLinked"
+      @linked="onCodexLinked"
+    />
+
+    <AddProviderDialog
+      v-model:open="addDialogOpen"
+      :provider-kind="addDialogKind"
+      mode="create"
+      @deleted="onDeleted"
+      @saved="onSaved"
+    />
+  </div>
+</template>

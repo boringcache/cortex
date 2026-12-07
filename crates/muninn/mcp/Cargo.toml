@@ -1,0 +1,25 @@
+[package]
+name = "muninn-mcp"
+version = "0.0.1"
+edition.workspace = true
+publish = false
+license = "Apache-2.0"
+description = "Muninn MCP stdio protocol and explicit tool registry"
+
+[[bin]]
+name = "muninn-mcp"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+muninn-core = { path = "../core" }
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

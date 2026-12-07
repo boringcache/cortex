@@ -1,0 +1,142 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/domain/shared-kernel",
+  "crates/domain/rook-core",
+  "crates/test-support",
+  "crates/application/rook-usecases",
+  "crates/infrastructure/transport-axum",
+  "crates/infrastructure/auth-sqlite",
+  "crates/infrastructure/cache-memory",
+  "crates/infrastructure/audit-sqlite",
+  "crates/infrastructure/observability",
+  "crates/infrastructure/sse-stream",
+  "crates/infrastructure/providers-core",
+  "crates/infrastructure/providers-openai",
+  "crates/infrastructure/providers-anthropic",
+  "crates/infrastructure/providers-ollama",
+  "crates/infrastructure/providers-gemini",
+  "crates/infrastructure/encryption-inmemory",
+  "crates/infrastructure/provider-sqlite",
+  "crates/infrastructure/db-migration",
+  "crates/infrastructure/models-catalog",
+  "crates/infrastructure/combo-sqlite",
+  "crates/infrastructure/alias-sqlite",
+  "apps/rook",
+  "apps/huginn",
+  "crates/huginn/conformance",
+  "crates/huginn/core",
+  "crates/huginn/guards",
+  "crates/huginn/application",
+  "crates/huginn/runtime",
+  "crates/huginn/presentation",
+  "crates/huginn/plugin-api",
+  "crates/huginn/reference-extension",
+  "crates/huginn/rust-outline-component",
+  "crates/huginn/tool-bindings",
+  "crates/huginn/tool-component",
+  "crates/huginn/hook-bindings",
+  "crates/huginn/hook-component",
+  "crates/huginn/hook-failure-component",
+  "crates/huginn/provider-bindings",
+  "crates/huginn/provider-component",
+  "crates/huginn/outline-bindings",
+  "crates/muninn/core",
+  "crates/muninn/application",
+  "crates/muninn/neo4j",
+  "crates/muninn/providers",
+  "crates/muninn/bridge",
+  "crates/muninn/mcp",
+  "crates/muninn/ontology",
+  "apps/muninn",
+  "crates/muninn/c1-exporter",
+  "crates/muninn/observability",
+]
+
+[patch.crates-io]
+candle-core = { path = "third_party/candle-core" }
+dbus-secret-service = { path = "third_party/dbus-secret-service" }
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.81"
+[workspace.lints.rust]
+# Treat unsafe code as a lint violation
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -2 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+nursery = { level = "allow", priority = -1 }
+
+# Allow certain lints that are noisy in real-world code
+doc_markdown = "allow"
+unnested_or_patterns = "allow"
+unnecessary_struct_initialization = "allow"
+redundant_closure_for_method_calls = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+struct_excessive_bools = "allow"
+
+[workspace.dependencies]
+# Async
+async-trait = "0.1"
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+
+# Web
+axum = "0.8"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10.9"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# IDs
+uuid = { version = "1", features = ["v4", "serde"] }
+smol_str = { version = "0.3", features = ["serde"] }
+
+# Observability
+tracing = "0.1"
+
+# Database
+rusqlite = { version = "0.41", features = ["bundled"] }
+refinery = { version = "0.10", features = ["rusqlite"] }
+
+# HTTP clients
+reqwest = { version = "0.13", features = ["form", "json", "rustls"], default-features = false }
+
+# URL handling
+url = "2.5.9"
+
+# Config
+toml = "1.1"
+toml_edit = "0.25"
+
+# Utils
+parking_lot = "0.13"
+dirs = "7"
+rand = { version = "0.10", features = ["std_rng"] }
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+
+# Encryption
+aes-gcm = "0.11.0"
+argon2 = "0.6.0"
+base64 = "0.23"
+
+tempfile = "=3.27.0"
+
+# Dev tools (installed via cargo install or as dependencies)
+# cargo install cargo-hack cargo-udeps cargo-audit cargo-outdated cargo-llvm-cov cargo-spellcheck

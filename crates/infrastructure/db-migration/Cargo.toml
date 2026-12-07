@@ -1,0 +1,20 @@
+[package]
+name = "db-migration"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+rusqlite = { workspace = true }
+refinery = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = "=3.27.0"
+
+[lib]
+path = "src/lib.rs"
+
+[lints]
+workspace = true

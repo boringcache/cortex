@@ -1,0 +1,24 @@
+[package]
+name = "provider-sqlite"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+db-migration = { path = "../../infrastructure/db-migration" }
+shared-kernel = { path = "../../domain/shared-kernel" }
+rook-core = { path = "../../domain/rook-core" }
+
+async-trait = { workspace = true }
+chrono = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+refinery = { workspace = true }
+tempfile = "=3.27.0"
+
+[lints]
+workspace = true

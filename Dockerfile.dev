@@ -1,0 +1,70 @@
+# Stage 1: Build
+FROM rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea AS builder
+
+WORKDIR /app
+
+# Install build dependencies (Debian) + Node.js 24
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    pkg-config \
+    libssl-dev \
+    libsqlite3-dev \
+    ca-certificates \
+    curl \
+    gnupg \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# Keep dependency installation reusable when only application sources change.
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY apps/rook/dashboard/package.json apps/rook/dashboard/package.json
+RUN npm install -g "$(node -p "require('./package.json').packageManager")" \
+    && pnpm install --frozen-lockfile --ignore-scripts
+
+COPY Cargo.lock Cargo.toml rust-toolchain.toml ./
+COPY crates crates
+COPY apps apps
+# Cargo resolves local workspace patches even for a Rook-only build.
+COPY third_party/candle-core third_party/candle-core
+COPY third_party/dbus-secret-service third_party/dbus-secret-service
+
+# Build the project
+RUN cargo build --bin rook --release 2>&1
+
+# Stage 2: Minimal runtime
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+
+WORKDIR /app
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libssl3 \
+    libsqlite3-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Copy binary from builder (release build)
+COPY --from=builder /app/target/release/rook /usr/local/bin/rook
+
+# Copy test config
+COPY dev/test-configs/rook-minimal.toml /app/rook.toml
+
+# Expose default port
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+# Set config path via env var
+ENV ROOK_CONFIG=/app/rook.toml
+
+# Create non-root user (required for USER directive)
+RUN useradd -r -m -s /bin/false -u 1000 non-root 2>&1 || true \
+    && chown -R non-root:non-root /app
+
+USER non-root
+
+ENTRYPOINT ["/usr/local/bin/rook"]

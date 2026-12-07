@@ -1,0 +1,15 @@
+[package]
+name = "cortex-test-support"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+rook-core = { path = "../domain/rook-core" }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

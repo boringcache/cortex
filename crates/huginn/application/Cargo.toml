@@ -1,0 +1,26 @@
+[package]
+name = "huginn-application"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+
+[features]
+test-hooks = []
+
+[[test]]
+name = "runtime_binding_replacement"
+path = "tests/runtime_binding_replacement.rs"
+required-features = ["test-hooks"]
+
+[dependencies]
+huginn-core = { path = "../core" }
+async-trait.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

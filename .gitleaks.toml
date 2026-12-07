@@ -1,0 +1,319 @@
+[[rules]]
+id = "generic_api_key"
+description = "Generic API Key"
+regex = '''(?i)(api[_-]?key|apikey|api[_-]?token|apitoken)['"]?\s*[=:]\s*['"]?[a-zA-Z0-9_-]{20,}'''
+
+[[rules.allowlists]]
+description = "Synthetic persistence-test markers from the published Huginn permission commit"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/huginn/runtime/tests/sessions_persistence\.rs$''']
+regexes = [
+  '''(?i)^API_KEY=history-secret-marker$''',
+  '''(?i)^API_KEY=legacy-history-secret$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic wrong-credential-kind fixture in the connection credential-kind mismatch test"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/manage_connections/tests/mod\.rs$''']
+regexes = ['''(?i)^api_key:\s*"wrong-credential-kind$''']
+
+[[rules.allowlists]]
+description = "Documentation example showing the Rook API-key prefix and placeholder"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/api-key-troubleshooting\.md$''']
+regexes = ['''(?i)^apiKey["']?\s*:\s*"rk-your-new-key-here$''']
+
+[[rules.allowlists]]
+description = "Documentation example showing a nonfunctional Ollama API-key placeholder"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/rook/deployment\.md$''']
+regexes = ['''(?i)^api_key["']?\s*:\s*"ollama-xxxxxxxxxxxxxxxx$''']
+
+[[rules.allowlists]]
+description = "Nonfunctional Anthropic key used to verify sensitive error redaction"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/infrastructure/providers-anthropic/tests/provider\.rs$''']
+regexes = ['''sk-ant-api12345secret''']
+
+[[rules.allowlists]]
+description = "Documentation placeholder for a nonfunctional local Ollama API key in the former deployment guide"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/deployment\.md$''']
+regexes = ['''(?i)^api_key["']?\s*:\s*"ollama-xxxxxxxxxxxxxxxx$''']
+
+[[rules]]
+id = "aws_access_key"
+description = "AWS Access Key"
+regex = '''AKIA[0-9A-Z]{16}'''
+
+[[rules]]
+id = "aws_secret_key"
+description = "AWS Secret Key"
+regex = '''(?i)aws[_-]?secret[_-]?access[_-]?key\s*[=:]\s*['"]?[a-zA-Z0-9/+=]{40}'''
+
+[[rules]]
+id = "generic_secret"
+description = "Generic Secret"
+regex = '''(?i)(secret|password|passwd|pwd|token)['"]?\s*[=:]\s*['"]?[a-zA-Z0-9_-]{20,}'''
+
+[[rules.allowlists]]
+description = "Fake Codex token fixture in Rook server tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/src/server_tests\.rs$''']
+regexes = ['''(?i)=\s*"fake-codex-server-test-123$''']
+
+[[rules.allowlists]]
+description = "Generated password fixture in bootstrap status tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/auth/bootstrap_status\.rs$''']
+regexes = ['''(?i)^password:\s*strong_password_fixture$''']
+
+[[rules.allowlists]]
+description = "Synthetic cargo registry token fixture in the GM-05 build harness test"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^dev/muninn/tests/test_gm05_build\.py$''']
+regexes = ['''(?i)^token\s*=\s*"synthetic-test-value$''']
+
+
+[[rules.allowlists]]
+description = "OAuth client secret field binding in the connection update path; the value is a decrypted blob variable, not a literal secret"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/manage_connections\.rs$''']
+regexes = ['''(?i)^secret:\s*stored_client_secret$''']
+
+[[rules.allowlists]]
+description = "Synthetic secret markers in the Huginn Seatbelt denial tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/huginn/runtime/src/tools\.rs$''']
+regexes = [
+  '''(?i)^secret\s*=\s*"(other-workspace-secret-value|credential-fixture-secret-not-real|external-fixture-secret|unassigned-temp-fixture-secret|cwd-does-not-expand-permissions|symlink-target-fixture-secret)$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic Google access-token fixture in the connection credential-kind mismatch test"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/manage_connections/tests/mod\.rs$''']
+regexes = ['''(?i)^token["']?\s*:\s*"fake_google_access_token_data$''']
+
+[[rules.allowlists]]
+description = "JavaScript token variable assigned the geometry helper in the generated Cortex architecture diagram"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/architecture/cortex-overview\.html$''']
+regexes = ['''(?i)^token\s*=\s*relationshipTokenGeometry$''']
+
+[[rules.allowlists]]
+description = "JavaScript token variable assigned the geometry helper in the generated Huginn architecture diagram"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/architecture/huginn-architecture\.html$''']
+regexes = ['''(?i)^token\s*=\s*relationshipTokenGeometry$''']
+
+[[rules.allowlists]]
+description = "JavaScript token variable assigned the geometry helper in the generated Muninn architecture diagram"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/architecture/muninn-architecture\.html$''']
+regexes = ['''(?i)^token\s*=\s*relationshipTokenGeometry$''']
+
+[[rules.allowlists]]
+description = "JavaScript token variable assigned the geometry helper in the generated Rook architecture diagram"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/architecture/rook-architecture\.html$''']
+regexes = ['''(?i)^token\s*=\s*relationshipTokenGeometry$''']
+
+[[rules.allowlists]]
+description = "Rook signing-secret helper calls are identifiers, not secret values"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/src/di\.rs$''']
+regexes = [
+  '''(?i)^secret\s*=\s*resolve_api_key_secret$''',
+  '''(?i)^secret\s*=\s*generate_setup_token$''',
+  '''(?i)^token\s*=\s*generate_setup_token$''',
+]
+
+[[rules.allowlists]]
+description = "Documentation placeholders for generated secret values"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/rook/deployment\.md$''']
+regexes = ['''(?i)^secret\s*=\s*paste-the-generated-value-here$''']
+
+[[rules.allowlists]]
+description = "Nonfunctional OAuth token fixture in Rook dependency-injection tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/tests/di_tests\.rs$''']
+regexes = [
+  '''(?i)^token\s*:\s*"oauth-access-token-123$''',
+  '''(?i)^token\s*=\s*generate_setup_token$''',
+]
+
+[[rules.allowlists]]
+description = "Pre-login token helper calls in CSRF session-binding tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/infrastructure/transport-axum/tests/csrf_session_binding\.rs$''']
+regexes = ['''(?i)^token\s*=\s*fetch_pre_login_token$''']
+
+[[rules.allowlists]]
+description = "Random password generator calls and synthetic password fixtures in bootstrap route tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/infrastructure/transport-axum/tests/bootstrap_routes\.rs$''']
+regexes = [
+  '''(?i)^password["']?\s*:\s*random_strong_password$''',
+  '''(?i)^password"\s*:\s*TEST_FIXTURE_PASSWORD$''',
+  '''(?i)^token"\s*:\s*"rk-setup-wrong-token$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic API-key hash secret in the Rook end-to-end Docker test"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^dev/e2e/run-api-keys-e2e\.sh$''']
+regexes = [
+  '''(?i)^secret\s*=\s*"cortex-e2e-api-key-secret-00000000000000000000000000000000$''',
+  '''(?i)^SECRET="test-secret-for-e2e-testing-only$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic hash secret in the test-server Docker image"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^dev/Dockerfile\.test-server$''']
+regexes = ['''(?i)^secret=test-secret-for-dev-only-do-not-use-in-production$''']
+
+[[rules.allowlists]]
+description = "Synthetic API-key hash secret in the Docker Compose test service"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^dev/docker-compose\.test\.yml$''']
+regexes = [
+  '''(?i)^secret=cortex-test-api-key-secret-000000000000000000000000000000$''',
+  '''(?i)^SECRET=test-secret-for-dev-only-do-not-use-in-production$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic passwords and setup token in the dashboard auth-store tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/dashboard/src/stores/auth\.spec\.ts$''']
+regexes = [
+  '''(?i)^password\s*:\s*['"]test-fixture-password$''',
+  '''(?i)^token\s*:\s*['"]rk-setup-token-from-logs$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic password and CSRF token fixtures in the dashboard API tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/dashboard/src/lib/api\.spec\.ts$''']
+regexes = [
+  '''(?i)^password\s*:\s*['"]test-fixture-password$''',
+  '''(?i)^token\s*:\s*['"]csrf-from-login-body$''',
+]
+
+[[rules.allowlists]]
+description = "Synthetic bearer token in Muninn bridge context tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/muninn/bridge/tests/context\.rs$''']
+regexes = ['''(?i)^token\s*=\s*"synthetic-bridge-token-123$''']
+
+[[rules.allowlists]]
+description = "Publishable SonarCloud project badge token in the historical README badge URL; project badge tokens grant no project access and are meant to be public"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^README\.md$''']
+regexes = ['''^token=fefb3503ebdc74104af9a848d3444ba86008c9b0$''']
+
+[[rules.allowlists]]
+description = "Synthetic verification token in the vendored Playwright authentication-flows example"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^\.agents/skills/testing/playwright-best-practices/advanced/authentication-flows\.md$''']
+regexes = ['''(?i)^Token\s*=\s*'test-verification-abc123$''']
+
+[[rules.allowlists]]
+description = "Synthetic payment-intent client secret in the vendored Playwright third-party example"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^\.agents/skills/testing/playwright-best-practices/advanced/third-party\.md$''']
+regexes = ['''(?i)^Secret:\s*"pi_mock_123_secret_mock$''']
+
+[[rules.allowlists]]
+description = "Synthetic admin password fixture in Rook dependency-injection tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^apps/rook/tests/di_tests\.rs$''']
+regexes = ['''(?i)^password\s*:\s*"Test-fixture-password-123$''']
+
+[[rules.allowlists]]
+description = "Synthetic strong-password constant in the set-admin-password use-case tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/auth/set_admin_password\.rs$''']
+regexes = ['''(?i)^password\s*:\s*STRONG_TEST_PASSWORD$''']
+
+[[rules.allowlists]]
+description = "Synthetic Google access-token fixture declared in the connection use-case test helper"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/application/rook-usecases/src/manage_connections\.rs$''']
+regexes = ['''(?i)^token\s*:\s*"fake_google_access_token_data$''']
+
+[[rules.allowlists]]
+description = "Synthetic password fixtures in the HTTP authentication integration tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^crates/infrastructure/transport-axum/tests/auth_integration_tests\.rs$''']
+regexes = ['''(?i)^password\s*:\s*TEST_FIXTURE_PASSWORD(?:_WRONG|_ANY)?$''']
+
+[[rules.allowlists]]
+description = "Synthetic password assignment in the Muninn product-chain fixture security tests"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^dev/muninn/tests/test_product_chain_fixture_security\.py$''']
+regexes = ['''(?i)^password\s*=\s*product_chain_fixture$''']
+
+[[rules.allowlists]]
+description = "Documentation placeholder for the hash secret in the former deployment guide"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/deployment\.md$''']
+regexes = ['''(?i)^SECRET="?your-hash-secret-here$''']
+
+[[rules.allowlists]]
+description = "Documentation placeholder for the generated hash secret in the API-key troubleshooting guide"
+condition = "AND"
+regexTarget = "match"
+paths = ['''^docs/api-key-troubleshooting\.md$''']
+regexes = ['''(?i)^SECRET="your-generated-secret-here$''']
+
+[[rules]]
+id = "openai_gcp_hf_api_key"
+description = "OpenAI/GCP/Hugging Face API Key pattern"
+regex = '''sk-[a-zA-Z0-9]{20,}|AIza[a-zA-Z0-9_-]{35}|hf_[a-zA-Z0-9]{34,}'''
+
+[allowlist]
+paths = [
+  '''node_modules/.*''',
+  '''target/.*''',
+  '''\.git/.*''',
+]

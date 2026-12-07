@@ -1,0 +1,2295 @@
+// audit-sqlite — SQLite-backed implementation of AuditPort
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rook_core::{
+    ApiKeyId, AuditEntry, AuditPort, CostBreakdown, Pagination, QuotaObservation,
+    QuotaObservationQuery, QuotaObservationRecorderPort, RequestStatus, UsageEntry, UsageFilters,
+    UsageRecorderPort, UsageSummary,
+};
+use rusqlite::{params, Connection};
+use shared_kernel::{ConnectionId, CortexError, CortexResult, ModelId, ProviderId, RequestId};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use tokio::sync::{mpsc, Mutex};
+
+const QUOTA_OBSERVATION_QUEUE_CAPACITY: usize = 1024;
+
+/// SQLite-backed audit log.
+///
+/// Schema:
+///   CREATE TABLE audit (
+///     id          INTEGER PRIMARY KEY AUTOINCREMENT,
+///     request_id  TEXT NOT NULL,
+///     provider    TEXT NOT NULL,
+///     model       TEXT NOT NULL,
+///     status      TEXT NOT NULL,
+///     prompt_tokens      INTEGER,
+///     completion_tokens  INTEGER,
+///     total_tokens       INTEGER,
+///     estimated_cost_usd REAL,
+///     latency_ms  INTEGER NOT NULL,
+///     timestamp   TEXT NOT NULL,
+///     combo_id TEXT,
+///     combo_step_index INTEGER,
+///     connection_id TEXT,
+///     provider_runtime_id TEXT
+///   );
+pub struct SqliteAudit {
+    conn: Mutex<Connection>,
+}
+
+impl SqliteAudit {
+    pub fn new(db_path: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE IF NOT EXISTS audit (
+                id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id  TEXT NOT NULL,
+                provider    TEXT NOT NULL,
+                model       TEXT NOT NULL,
+                status      TEXT NOT NULL,
+                prompt_tokens      INTEGER,
+                completion_tokens  INTEGER,
+                total_tokens       INTEGER,
+                estimated_cost_usd REAL,
+                latency_ms  INTEGER NOT NULL,
+                timestamp   TEXT NOT NULL,
+                combo_id TEXT,
+                combo_step_index INTEGER,
+                connection_id TEXT,
+                provider_runtime_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_request_id ON audit(request_id);
+            CREATE INDEX IF NOT EXISTS idx_audit_provider ON audit(provider);
+            CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit(timestamp);",
+        )?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+}
+
+#[async_trait]
+impl AuditPort for SqliteAudit {
+    async fn record(&self, entry: AuditEntry) -> CortexResult<()> {
+        let status_str = match entry.status {
+            RequestStatus::Success => "success",
+            RequestStatus::Failure => "failure",
+            RequestStatus::RateLimited => "rate_limited",
+            RequestStatus::Timeout => "timeout",
+        };
+
+        let (prompt_tokens, completion_tokens, total_tokens, estimated_cost) = entry
+            .usage
+            .map(|u| {
+                (
+                    u.prompt_tokens,
+                    u.completion_tokens,
+                    u.total_tokens,
+                    u.estimated_cost_usd,
+                )
+            })
+            .unwrap_or((0, 0, 0, None));
+
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO audit
+             (request_id, provider, model, status,
+              prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd,
+              latency_ms, timestamp, combo_id, combo_step_index,
+              connection_id, provider_runtime_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                entry.request_id.to_string(),
+                entry.provider.to_string(),
+                entry.model.to_string(),
+                status_str,
+                prompt_tokens,
+                completion_tokens,
+                total_tokens,
+                estimated_cost,
+                entry.latency_ms as i64,
+                entry.timestamp.to_rfc3339(),
+                entry.combo_id.map(|id| id.to_string()),
+                entry.combo_step_index.map(|index| index as i64),
+                entry.connection_id.map(|id| id.to_string()),
+                entry.provider_runtime_id.map(|id| id.to_string()),
+            ],
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite insert failed: {e}")))?;
+
+        Ok(())
+    }
+}
+
+/// SQLite-backed usage history repository.
+pub struct SqliteUsageRepository {
+    conn: Arc<Mutex<Connection>>,
+    quota_observation_sender: StdMutex<Option<mpsc::Sender<Vec<QuotaObservation>>>>,
+    quota_observation_worker: StdMutex<Option<std::thread::JoinHandle<usize>>>,
+    shutdown_lock: Mutex<()>,
+}
+
+impl SqliteUsageRepository {
+    pub fn new(db_path: &Path) -> CortexResult<Self> {
+        let conn = Connection::open(db_path)
+            .map_err(|e| CortexError::provider(format!("sqlite open failed: {e}")))?;
+        // Schema (usage_history table and indexes) is managed by db-migration/V2__usage_history.sql.
+        // Calling code must run run_startup_migrations() before using the repository.
+        // The busy timeout makes writes wait for a lock instead of failing at once.
+        conn.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+            .map_err(|e| CortexError::provider(format!("sqlite pragma setup failed: {e}")))?;
+        let worker_conn = Connection::open(db_path)
+            .map_err(|e| CortexError::provider(format!("sqlite quota worker open failed: {e}")))?;
+        worker_conn
+            .execute_batch("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+            .map_err(|e| {
+                CortexError::provider(format!("sqlite quota worker pragma setup failed: {e}"))
+            })?;
+        let (quota_observation_sender, receiver) = mpsc::channel(QUOTA_OBSERVATION_QUEUE_CAPACITY);
+        let quota_observation_worker = std::thread::Builder::new()
+            .name("quota-observation-writer".to_string())
+            .spawn(move || quota_observation_worker(worker_conn, receiver))
+            .map_err(|e| CortexError::provider(format!("sqlite quota worker spawn failed: {e}")))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            quota_observation_sender: StdMutex::new(Some(quota_observation_sender)),
+            quota_observation_worker: StdMutex::new(Some(quota_observation_worker)),
+            shutdown_lock: Mutex::new(()),
+        })
+    }
+
+    pub async fn delete_older_than(&self, retention_days: u32) -> CortexResult<u64> {
+        let mut total_deleted: u64 = 0;
+
+        loop {
+            // Hold the shared connection only for one batch. Quota preflight reads
+            // can acquire it between retention transactions.
+            let deleted = {
+                let conn = self.conn.lock().await;
+                let cutoff = format!("datetime('now', '-' || {} || ' days')", retention_days);
+                let batch: Vec<i64> = conn
+                    .prepare(&format!(
+                        "SELECT rowid FROM usage_history WHERE timestamp < {cutoff} LIMIT 1000"
+                    ))
+                    .map_err(|e| CortexError::provider(format!("sqlite prepare failed: {e}")))?
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .map_err(|e| CortexError::provider(format!("sqlite select failed: {e}")))?
+                    .filter_map(|row| row.ok())
+                    .collect();
+
+                if batch.is_empty() {
+                    break;
+                }
+
+                let tx = conn.unchecked_transaction().map_err(|e| {
+                    CortexError::provider(format!("sqlite transaction failed: {e}"))
+                })?;
+                let placeholders = batch.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                let deleted = tx
+                    .execute(
+                        &format!("DELETE FROM usage_history WHERE rowid IN ({placeholders})"),
+                        rusqlite::params_from_iter(batch.iter()),
+                    )
+                    .map_err(|e| CortexError::provider(format!("sqlite delete failed: {e}")))?;
+                tx.commit()
+                    .map_err(|e| CortexError::provider(format!("sqlite commit failed: {e}")))?;
+                deleted
+            };
+
+            total_deleted += deleted as u64;
+            if deleted < 1000 {
+                break;
+            }
+        }
+
+        Ok(total_deleted)
+    }
+
+    /// Delete only expired upstream quota observations; local usage is untouched.
+    ///
+    /// Batched like [`Self::delete_older_than`]: SELECT rowid batches of 1000
+    /// deleted inside a transaction per batch, so a large expired backlog
+    /// never holds a single long write transaction.
+    pub async fn delete_quota_observations_older_than(
+        &self,
+        retention_days: u32,
+    ) -> CortexResult<u64> {
+        let mut total_deleted: u64 = 0;
+
+        loop {
+            // Release the shared connection after each committed batch so a
+            // latest-observation read can run between retention transactions.
+            let deleted = {
+                let conn = self.conn.lock().await;
+                let cutoff = format!("datetime('now', '-' || {} || ' days')", retention_days);
+                let batch: Vec<i64> = conn
+                    .prepare(&format!(
+                        "SELECT rowid FROM provider_quota_observations
+                         WHERE datetime(observed_at) < {cutoff} LIMIT 1000"
+                    ))
+                    .map_err(|e| CortexError::provider(format!("sqlite prepare failed: {e}")))?
+                    .query_map([], |row| row.get::<_, i64>(0))
+                    .map_err(|e| CortexError::provider(format!("sqlite select failed: {e}")))?
+                    .filter_map(|row| row.ok())
+                    .collect();
+
+                if batch.is_empty() {
+                    break;
+                }
+
+                let tx = conn.unchecked_transaction().map_err(|e| {
+                    CortexError::provider(format!("sqlite transaction failed: {e}"))
+                })?;
+                let placeholders = batch.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+                tx.execute(
+                    &format!(
+                        "DELETE FROM provider_quota_observation_latest
+                         WHERE observation_id IN ({placeholders})"
+                    ),
+                    rusqlite::params_from_iter(batch.iter()),
+                )
+                .map_err(|e| {
+                    CortexError::provider(format!("sqlite quota latest retention failed: {e}"))
+                })?;
+                let deleted = tx
+                    .execute(
+                        &format!(
+                            "DELETE FROM provider_quota_observations WHERE rowid IN ({placeholders})"
+                        ),
+                        rusqlite::params_from_iter(batch.iter()),
+                    )
+                    .map_err(|e| {
+                        CortexError::provider(format!("sqlite quota retention failed: {e}"))
+                    })?;
+                tx.commit()
+                    .map_err(|e| CortexError::provider(format!("sqlite commit failed: {e}")))?;
+                deleted
+            };
+
+            total_deleted += deleted as u64;
+            if deleted < 1000 {
+                break;
+            }
+        }
+
+        Ok(total_deleted)
+    }
+}
+
+#[async_trait]
+impl QuotaObservationRecorderPort for SqliteUsageRepository {
+    async fn record_observation(&self, observation: QuotaObservation) -> CortexResult<()> {
+        self.record_observations(vec![observation]).await?;
+        Ok(())
+    }
+
+    async fn record_observations(&self, observations: Vec<QuotaObservation>) -> CortexResult<()> {
+        if observations.is_empty() {
+            return Ok(());
+        }
+        let sender = self
+            .quota_observation_sender
+            .lock()
+            .expect("quota sender mutex poisoned");
+        if let Some(sender) = sender.as_ref() {
+            enqueue_quota_observation_batch(sender, observations);
+        } else {
+            // Explicit shutdown has closed the recorder; preserve provider success semantics.
+            metrics::counter!("quota_observation_dropped_total").increment(1);
+            tracing::warn!("dropping quota observation batch because writer is shutting down");
+        }
+        Ok(())
+    }
+
+    async fn list_observations(
+        &self,
+        provider: Option<ProviderId>,
+    ) -> CortexResult<Vec<QuotaObservation>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(
+                "SELECT provider_kind, provider_runtime_id, connection_id, metric, source,
+                        scope, window, quota_limit, remaining, reset_at,
+                        reset_after_milliseconds, observed_at
+                 FROM provider_quota_observations
+                 WHERE (?1 IS NULL OR provider_runtime_id = ?1)
+                 ORDER BY observed_at DESC, id DESC",
+            )
+            .map_err(|e| CortexError::provider(format!("sqlite quota list prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(
+                [provider.map(|id| id.to_string())],
+                map_quota_observation_row,
+            )
+            .map_err(|e| CortexError::provider(format!("sqlite quota list failed: {e}")))?;
+        rows.map(|row| {
+            row.map_err(|e| CortexError::provider(format!("sqlite quota row failed: {e}")))
+        })
+        .collect()
+    }
+
+    /// Read the newest observation of each series from the series index.
+    ///
+    /// The query walks the ordered series prefix instead of ranking or limiting
+    /// raw historical rows, so older observations for a chatty series cannot
+    /// crowd out a different series.
+    async fn latest_observations(
+        &self,
+        query: &QuotaObservationQuery,
+    ) -> CortexResult<Vec<QuotaObservation>> {
+        let connection = Arc::clone(&self.conn);
+        let query = query.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = connection.blocking_lock();
+            let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            let mut sql = String::from(
+                "SELECT observation.provider_kind, observation.provider_runtime_id,
+                        observation.connection_id, observation.metric, observation.source,
+                        observation.scope, observation.window, observation.quota_limit,
+                        observation.remaining, observation.reset_at,
+                        observation.reset_after_milliseconds, observation.observed_at
+                 FROM provider_quota_observation_latest AS latest
+                 JOIN provider_quota_observations AS observation
+                   ON observation.id = latest.observation_id",
+            );
+            let mut filters: Vec<String> = Vec::new();
+
+            if !query.connection_ids.is_empty() {
+                let placeholders = vec!["?"; query.connection_ids.len()].join(",");
+                filters.push(format!("latest.connection_id IN ({placeholders})"));
+                for connection_id in &query.connection_ids {
+                    params.push(Box::new(connection_id.to_string()));
+                }
+            }
+            if let Some(provider) = &query.provider {
+                filters.push("latest.provider_runtime_id = ?".to_string());
+                params.push(Box::new(provider.to_string()));
+            }
+            if let Some(metric) = &query.metric {
+                filters.push("latest.metric = ?".to_string());
+                params.push(Box::new(metric.clone()));
+            }
+            if let Some(source) = &query.source {
+                filters.push("latest.source = ?".to_string());
+                params.push(Box::new(source.clone()));
+            }
+
+            if !filters.is_empty() {
+                sql.push_str(" WHERE ");
+                sql.push_str(&filters.join(" AND "));
+            }
+            sql.push_str(" ORDER BY observation.observed_at DESC, observation.id DESC LIMIT ?");
+            params.push(Box::new(query.clamped_limit() as i64));
+
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                CortexError::provider(format!("sqlite quota latest prepare failed: {e}"))
+            })?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                    map_quota_observation_row,
+                )
+                .map_err(|e| CortexError::provider(format!("sqlite quota latest failed: {e}")))?;
+            rows.map(|row| {
+                row.map_err(|e| CortexError::provider(format!("sqlite quota row failed: {e}")))
+            })
+            .collect()
+        })
+        .await
+        .map_err(|error| {
+            CortexError::provider(format!("sqlite quota latest task failed: {error}"))
+        })?
+    }
+}
+
+impl SqliteUsageRepository {
+    /// Closes the quota writer, drains all accepted batches, and joins its thread.
+    ///
+    /// Call this during application shutdown, after stopping producers. Dropping the
+    /// repository without explicit shutdown detaches the worker rather than blocking
+    /// whichever thread releases the final repository reference.
+    pub async fn shutdown(&self) -> CortexResult<()> {
+        let _shutdown_guard = self.shutdown_lock.lock().await;
+        self.quota_observation_sender
+            .lock()
+            .expect("quota sender mutex poisoned")
+            .take();
+        let worker = self
+            .quota_observation_worker
+            .lock()
+            .expect("quota worker mutex poisoned")
+            .take();
+        if let Some(worker) = worker {
+            let failed_batches = tokio::task::spawn_blocking(move || worker.join())
+                .await
+                .map_err(|error| {
+                    CortexError::provider(format!("quota writer shutdown task failed: {error}"))
+                })?
+                .map_err(|_| CortexError::provider("quota observation writer thread panicked"))?;
+            if failed_batches > 0 {
+                tracing::error!(
+                    failed_batches,
+                    "quota observation worker exited with write failures"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Map one `provider_quota_observations` row into the domain model.
+fn map_quota_observation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaObservation> {
+    let provider_id: String = row.get(0)?;
+    // Legacy rows may still carry pre-migration spellings; the descriptor
+    // alias map resolves them so no stored observation is dropped.
+    let provider_id = rook_core::descriptor_for(&provider_id)
+        .ok_or_else(|| {
+            rusqlite::Error::InvalidColumnType(
+                0,
+                "provider_kind".to_string(),
+                rusqlite::types::Type::Text,
+            )
+        })?
+        .id
+        .to_string();
+    let connection_id: Option<String> = row.get(2)?;
+    let connection_id = connection_id
+        .map(|id| {
+            ConnectionId::parse_str(&id).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(
+                    2,
+                    "connection_id".to_string(),
+                    rusqlite::types::Type::Text,
+                )
+            })
+        })
+        .transpose()?;
+    let reset_at: Option<String> = row.get(9)?;
+    let reset_at = reset_at
+        .map(|value| {
+            DateTime::parse_from_rfc3339(&value)
+                .map(|date| date.with_timezone(&Utc))
+                .map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        9,
+                        "reset_at".to_string(),
+                        rusqlite::types::Type::Text,
+                    )
+                })
+        })
+        .transpose()?;
+    let observed_at: String = row.get(11)?;
+    let observed_at = DateTime::parse_from_rfc3339(&observed_at)
+        .map(|date| date.with_timezone(&Utc))
+        .map_err(|_| {
+            rusqlite::Error::InvalidColumnType(
+                11,
+                "observed_at".to_string(),
+                rusqlite::types::Type::Text,
+            )
+        })?;
+    let reset_after_milliseconds: Option<i64> = row.get(10)?;
+    Ok(QuotaObservation {
+        provider_id,
+        provider: ProviderId::new(row.get::<_, String>(1)?),
+        connection_id,
+        metric: row.get(3)?,
+        source: row.get(4)?,
+        scope: row.get(5)?,
+        window: row.get(6)?,
+        limit: row.get(7)?,
+        remaining: row.get(8)?,
+        reset_at,
+        reset_after_milliseconds: reset_after_milliseconds
+            .map(|value| {
+                u64::try_from(value).map_err(|_| {
+                    rusqlite::Error::InvalidColumnType(
+                        10,
+                        "reset_after_milliseconds".to_string(),
+                        rusqlite::types::Type::Integer,
+                    )
+                })
+            })
+            .transpose()?,
+        observed_at,
+    })
+}
+
+fn enqueue_quota_observation_batch(
+    sender: &mpsc::Sender<Vec<QuotaObservation>>,
+    observations: Vec<QuotaObservation>,
+) -> bool {
+    // Intentionally nonblocking: on a full/closed queue, the whole response batch is
+    // dropped rather than delaying or changing the provider response.
+    match sender.try_send(observations) {
+        Ok(()) => true,
+        Err(error) => {
+            metrics::counter!("quota_observation_dropped_total").increment(1);
+            tracing::warn!(%error, "dropping quota observation batch because writer queue is unavailable");
+            false
+        }
+    }
+}
+
+fn quota_observation_worker(
+    conn: Connection,
+    mut receiver: mpsc::Receiver<Vec<QuotaObservation>>,
+) -> usize {
+    let mut failed_batches = 0;
+    while let Some(first_batch) = receiver.blocking_recv() {
+        // Keep each provider response as its own transaction. A malformed/failed
+        // batch cannot roll back unrelated observations queued behind it.
+        if let Err(error) = persist_quota_observations(&conn, &first_batch) {
+            failed_batches += 1;
+            metrics::counter!("quota_observation_write_failed_total").increment(1);
+            tracing::warn!(%error, count = first_batch.len(), "failed to persist quota observation batch");
+        }
+    }
+    failed_batches
+}
+
+fn persist_quota_observations(
+    conn: &Connection,
+    observations: &[QuotaObservation],
+) -> CortexResult<()> {
+    if observations.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| CortexError::provider(format!("sqlite quota transaction failed: {e}")))?;
+    for observation in observations {
+        let reset_after_milliseconds = observation
+            .reset_after_milliseconds
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|e| CortexError::provider(format!("invalid quota reset duration: {e}")))?;
+        tx.execute(
+            "INSERT INTO provider_quota_observations (
+                provider_kind, provider_runtime_id, connection_id, metric, source,
+                scope, window, quota_limit, remaining, reset_at,
+                reset_after_milliseconds, observed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                observation.provider_id.as_str(),
+                observation.provider.to_string(),
+                observation.connection_id.map(|id| id.to_string()),
+                observation.metric,
+                observation.source,
+                observation.scope,
+                observation.window,
+                observation.limit,
+                observation.remaining,
+                observation.reset_at.map(|value| value.to_rfc3339()),
+                reset_after_milliseconds,
+                observation.observed_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite quota insert failed: {e}")))?;
+        let observation_id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM provider_quota_observation_latest
+             WHERE connection_id IS ?1 AND metric = ?2 AND scope IS ?3
+               AND window IS ?4 AND source = ?5 AND provider_runtime_id = ?6
+               AND EXISTS (
+                   SELECT 1 FROM provider_quota_observations AS previous
+                   WHERE previous.id = provider_quota_observation_latest.observation_id
+                     AND (previous.observed_at < ?7
+                          OR (previous.observed_at = ?7 AND previous.id < ?8))
+               )",
+            params![
+                observation.connection_id.map(|id| id.to_string()),
+                observation.metric,
+                observation.scope,
+                observation.window,
+                observation.source,
+                observation.provider.to_string(),
+                observation.observed_at.to_rfc3339(),
+                observation_id,
+            ],
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite quota latest delete failed: {e}")))?;
+        tx.execute(
+            "INSERT INTO provider_quota_observation_latest (
+                connection_id, metric, scope, window, source, provider_runtime_id, observation_id
+             )
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM provider_quota_observation_latest AS latest
+                 WHERE latest.connection_id IS ?1 AND latest.metric = ?2
+                   AND latest.scope IS ?3 AND latest.window IS ?4
+                   AND latest.source = ?5 AND latest.provider_runtime_id = ?6
+             )",
+            params![
+                observation.connection_id.map(|id| id.to_string()),
+                observation.metric,
+                observation.scope,
+                observation.window,
+                observation.source,
+                observation.provider.to_string(),
+                observation_id,
+            ],
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite quota latest insert failed: {e}")))?;
+    }
+    tx.commit()
+        .map_err(|e| CortexError::provider(format!("sqlite quota commit failed: {e}")))?;
+    Ok(())
+}
+
+#[async_trait]
+impl UsageRecorderPort for SqliteUsageRepository {
+    async fn record(&self, entry: UsageEntry) -> CortexResult<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO usage_history (
+                request_id, provider, model, status, requested_tier, api_key_id, connection_id,
+                tokens_prompt, tokens_completion, tokens_cache_read, tokens_cache_creation,
+                tokens_reasoning, ttft_ms, latency_ms, cost_usd, timestamp
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                entry.request_id.to_string(),
+                entry.provider.to_string(),
+                entry.model.to_string(),
+                status_to_str(entry.status),
+                entry.requested_tier,
+                entry.api_key_id.map(|id| id.to_string()),
+                entry.connection_id.map(|id| id.to_string()),
+                entry.tokens_prompt.map(|value| value as i64),
+                entry.tokens_completion.map(|value| value as i64),
+                entry.tokens_cache_read.map(|value| value as i64),
+                entry.tokens_cache_creation.map(|value| value as i64),
+                entry.tokens_reasoning.map(|value| value as i64),
+                entry.ttft_ms.map(|value| value as i64),
+                entry.latency_ms as i64,
+                entry.cost_usd,
+                entry.timestamp.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite usage insert failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn list(
+        &self,
+        filters: UsageFilters,
+        pagination: Pagination,
+    ) -> CortexResult<Vec<UsageEntry>> {
+        let pagination = pagination.clamped();
+        let conn = self.conn.lock().await;
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT request_id, provider, model, status, requested_tier, api_key_id, connection_id,
+                        tokens_prompt, tokens_completion, tokens_cache_read, tokens_cache_creation,
+                        tokens_reasoning, ttft_ms, latency_ms, cost_usd, timestamp
+                 FROM usage_history
+                 {}
+                 ORDER BY timestamp DESC
+                 LIMIT ?8 OFFSET ?9",
+                usage_filter_where_sql()
+            ))
+            .map_err(|e| CortexError::provider(format!("sqlite usage list prepare failed: {e}")))?;
+        let params = filter_params(&filters);
+        let rows = stmt
+            .query_map(
+                params![
+                    params.provider,
+                    params.model,
+                    params.api_key_id,
+                    params.connection_id,
+                    params.start,
+                    params.end,
+                    params.status,
+                    pagination.limit as i64,
+                    pagination.offset as i64,
+                ],
+                row_to_usage_entry,
+            )
+            .map_err(|e| CortexError::provider(format!("sqlite usage list failed: {e}")))?;
+
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(
+                row.map_err(|e| CortexError::provider(format!("sqlite usage row failed: {e}")))?,
+            );
+        }
+        Ok(entries)
+    }
+
+    async fn count(&self, filters: UsageFilters) -> CortexResult<u64> {
+        let conn = self.conn.lock().await;
+        let params = filter_params(&filters);
+        let count: i64 = conn
+            .query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM usage_history {}",
+                    usage_filter_where_sql()
+                ),
+                params![
+                    params.provider,
+                    params.model,
+                    params.api_key_id,
+                    params.connection_id,
+                    params.start,
+                    params.end,
+                    params.status,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|e| CortexError::provider(format!("sqlite usage count failed: {e}")))?;
+        Ok(count as u64)
+    }
+
+    async fn summary(&self, filters: UsageFilters) -> CortexResult<UsageSummary> {
+        let conn = self.conn.lock().await;
+        let params = filter_params(&filters);
+        conn.query_row(
+            &format!(
+                "SELECT COUNT(*) AS total_requests,
+                        COALESCE(SUM(tokens_prompt), 0) AS total_prompt_tokens,
+                        COALESCE(SUM(tokens_completion), 0) AS total_completion_tokens,
+                        COALESCE(SUM(tokens_cache_read), 0) AS total_cache_read_tokens,
+                        COALESCE(SUM(tokens_cache_creation), 0) AS total_cache_creation_tokens,
+                        COALESCE(SUM(tokens_reasoning), 0) AS total_reasoning_tokens,
+                        AVG(ttft_ms) AS avg_ttft_ms,
+                        COALESCE(AVG(latency_ms), 0) AS avg_latency_ms
+                 FROM usage_history {}",
+                usage_filter_where_sql()
+            ),
+            params![
+                params.provider,
+                params.model,
+                params.api_key_id,
+                params.connection_id,
+                params.start,
+                params.end,
+                params.status,
+            ],
+            |row| {
+                Ok(UsageSummary {
+                    total_requests: row.get::<_, i64>(0)? as u64,
+                    total_prompt_tokens: row.get::<_, i64>(1)? as u64,
+                    total_completion_tokens: row.get::<_, i64>(2)? as u64,
+                    total_cache_read_tokens: row.get::<_, i64>(3)? as u64,
+                    total_cache_creation_tokens: row.get::<_, i64>(4)? as u64,
+                    total_reasoning_tokens: row.get::<_, i64>(5)? as u64,
+                    avg_ttft_ms: row.get(6)?,
+                    avg_latency_ms: row.get(7)?,
+                })
+            },
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite usage summary failed: {e}")))
+    }
+
+    async fn cost_breakdown(&self, filters: UsageFilters) -> CortexResult<CostBreakdown> {
+        let (total_cost_usd, known_cost_entries, unknown_cost_entries) =
+            query_cost_completeness(&self.conn, &filters).await?;
+        let by_provider =
+            query_cost_group(&self.conn, &filters, "provider", ProviderId::new).await?;
+        let by_model = query_cost_group(&self.conn, &filters, "model", ModelId::new).await?;
+        let by_api_key =
+            query_cost_group(&self.conn, &filters, "api_key_id", ApiKeyId::new).await?;
+        Ok(CostBreakdown {
+            total_cost_usd,
+            known_cost_entries,
+            unknown_cost_entries,
+            by_provider,
+            by_model,
+            by_api_key,
+        })
+    }
+}
+
+struct FilterParams {
+    provider: Option<String>,
+    model: Option<String>,
+    api_key_id: Option<String>,
+    connection_id: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
+    status: Option<&'static str>,
+}
+
+fn filter_params(filters: &UsageFilters) -> FilterParams {
+    FilterParams {
+        provider: filters.provider.as_ref().map(ToString::to_string),
+        model: filters.model.as_ref().map(ToString::to_string),
+        api_key_id: filters.api_key_id.as_ref().map(ToString::to_string),
+        connection_id: filters.connection_id.as_ref().map(ToString::to_string),
+        start: filters.start.map(|dt| dt.to_rfc3339()),
+        end: filters.end.map(|dt| dt.to_rfc3339()),
+        status: filters.status.map(status_to_str),
+    }
+}
+
+fn usage_filter_where_sql() -> &'static str {
+    "WHERE (?1 IS NULL OR provider = ?1)
+       AND (?2 IS NULL OR model = ?2)
+       AND (?3 IS NULL OR api_key_id = ?3)
+       AND (?4 IS NULL OR connection_id = ?4)
+       AND (?5 IS NULL OR timestamp >= ?5)
+       AND (?6 IS NULL OR timestamp <= ?6)
+       AND (?7 IS NULL OR status = ?7)"
+}
+
+fn status_to_str(status: RequestStatus) -> &'static str {
+    match status {
+        RequestStatus::Success => "success",
+        RequestStatus::Failure => "failure",
+        RequestStatus::RateLimited => "rate_limited",
+        RequestStatus::Timeout => "timeout",
+    }
+}
+
+fn status_from_str(status: &str) -> rusqlite::Result<RequestStatus> {
+    match status {
+        "success" => Ok(RequestStatus::Success),
+        "failure" => Ok(RequestStatus::Failure),
+        "rate_limited" => Ok(RequestStatus::RateLimited),
+        "timeout" => Ok(RequestStatus::Timeout),
+        _ => Err(rusqlite::Error::InvalidParameterName(format!(
+            "invalid usage status: {status}"
+        ))),
+    }
+}
+
+fn optional_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Option<u64>> {
+    row.get::<_, Option<i64>>(index)
+        .map(|value| value.map(|value| value as u64))
+}
+
+fn row_to_usage_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<UsageEntry> {
+    let request_id =
+        RequestId(row.get::<_, String>(0)?.parse().map_err(|_| {
+            rusqlite::Error::InvalidParameterName("invalid request_id".to_string())
+        })?);
+    let connection_id = row
+        .get::<_, Option<String>>(6)?
+        .map(|id| {
+            ConnectionId::parse_str(&id).map_err(|_| {
+                rusqlite::Error::InvalidParameterName("invalid connection_id".to_string())
+            })
+        })
+        .transpose()?;
+    let timestamp = chrono::DateTime::parse_from_rfc3339(&row.get::<_, String>(15)?)
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .map_err(|_| rusqlite::Error::InvalidParameterName("invalid timestamp".to_string()))?;
+
+    Ok(UsageEntry {
+        request_id,
+        provider: ProviderId::new(row.get::<_, String>(1)?),
+        model: ModelId::new(row.get::<_, String>(2)?),
+        status: status_from_str(&row.get::<_, String>(3)?)?,
+        requested_tier: row.get(4)?,
+        api_key_id: row.get::<_, Option<String>>(5)?.map(ApiKeyId::new),
+        connection_id,
+        tokens_prompt: optional_u64(row, 7)?,
+        tokens_completion: optional_u64(row, 8)?,
+        tokens_cache_read: optional_u64(row, 9)?,
+        tokens_cache_creation: optional_u64(row, 10)?,
+        tokens_reasoning: optional_u64(row, 11)?,
+        ttft_ms: optional_u64(row, 12)?,
+        latency_ms: row.get::<_, i64>(13)? as u64,
+        cost_usd: row.get(14)?,
+        timestamp,
+    })
+}
+
+async fn query_cost_completeness(
+    conn: &Mutex<Connection>,
+    filters: &UsageFilters,
+) -> CortexResult<(f64, u64, u64)> {
+    let conn = conn.lock().await;
+    let params = filter_params(filters);
+    conn.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(cost_usd), 0), COUNT(cost_usd), COUNT(*) - COUNT(cost_usd)
+             FROM usage_history {}",
+            usage_filter_where_sql()
+        ),
+        params![
+            params.provider,
+            params.model,
+            params.api_key_id,
+            params.connection_id,
+            params.start,
+            params.end,
+            params.status,
+        ],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get::<_, i64>(1)? as u64,
+                row.get::<_, i64>(2)? as u64,
+            ))
+        },
+    )
+    .map_err(|e| CortexError::provider(format!("sqlite usage cost completeness failed: {e}")))
+}
+
+async fn query_cost_group<K, F>(
+    conn: &Mutex<Connection>,
+    filters: &UsageFilters,
+    column: &str,
+    key: F,
+) -> CortexResult<HashMap<K, f64>>
+where
+    K: Eq + std::hash::Hash,
+    F: Fn(String) -> K,
+{
+    let sql = format!(
+        "SELECT {column}, COALESCE(SUM(cost_usd), 0) FROM usage_history {}
+         AND {column} IS NOT NULL GROUP BY {column}",
+        usage_filter_where_sql()
+    );
+    let conn = conn.lock().await;
+    let params = filter_params(filters);
+    let mut stmt = conn.prepare(&sql).map_err(|e| {
+        CortexError::provider(format!("sqlite usage cost group prepare failed: {e}"))
+    })?;
+    let rows = stmt
+        .query_map(
+            params![
+                params.provider,
+                params.model,
+                params.api_key_id,
+                params.connection_id,
+                params.start,
+                params.end,
+                params.status,
+            ],
+            |row| Ok((key(row.get::<_, String>(0)?), row.get::<_, f64>(1)?)),
+        )
+        .map_err(|e| CortexError::provider(format!("sqlite usage cost group failed: {e}")))?;
+
+    let mut groups = HashMap::new();
+    for row in rows {
+        let (group_key, cost) =
+            row.map_err(|e| CortexError::provider(format!("sqlite usage cost row failed: {e}")))?;
+        groups.insert(group_key, cost);
+    }
+    Ok(groups)
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+    use chrono::{Duration, TimeZone, Utc};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    }
+
+    fn usage_repo() -> (tempfile::TempDir, SqliteUsageRepository) {
+        let directory = tempfile::tempdir().expect("temporary test directory");
+        let db_path = directory.path().join("audit.db");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        db_migration::run_migrations(&db_path_str).expect("migrations");
+        let repo = SqliteUsageRepository::new(&db_path).expect("usage repo");
+        (directory, repo)
+    }
+
+    async fn wait_for_quota_rows(repo: &SqliteUsageRepository, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let count = repo
+                .list_observations(None)
+                .await
+                .expect("list quota observations")
+                .len();
+            if count >= expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "quota writer did not drain"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    fn timestamp(day: u32) -> chrono::DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 6, day, 12, 0, 0)
+            .single()
+            .expect("timestamp")
+    }
+
+    fn assert_float_eq(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < f64::EPSILON * 10.0);
+    }
+
+    fn entry(provider: &str, model: &str, day: u32, cost_usd: Option<f64>) -> UsageEntry {
+        UsageEntry {
+            request_id: RequestId::new(),
+            provider: ProviderId::new(provider),
+            model: ModelId::new(model),
+            status: RequestStatus::Success,
+            requested_tier: Some("premium".to_string()),
+            api_key_id: Some(ApiKeyId::new("key_123")),
+            connection_id: Some(ConnectionId::new()),
+            tokens_prompt: Some(100),
+            tokens_completion: Some(50),
+            tokens_cache_read: Some(25),
+            tokens_cache_creation: Some(10),
+            tokens_reasoning: Some(5),
+            ttft_ms: Some(150),
+            latency_ms: 400,
+            cost_usd,
+            timestamp: timestamp(day),
+        }
+    }
+
+    #[test]
+    fn usage_record_and_list_round_trips_complete_records() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let saved = entry("openai", "gpt-4o", 1, Some(0.0123));
+            let request_id = saved.request_id.clone();
+            let connection_id = saved.connection_id;
+
+            repo.record(saved).await.expect("record");
+
+            let rows = repo
+                .list(UsageFilters::default(), Pagination::default())
+                .await
+                .expect("list");
+            assert_eq!(rows.len(), 1);
+            let row = &rows[0];
+            assert_eq!(row.request_id, request_id);
+            assert_eq!(row.provider, ProviderId::new("openai"));
+            assert_eq!(row.model, ModelId::new("gpt-4o"));
+            assert_eq!(row.status, RequestStatus::Success);
+            assert_eq!(row.requested_tier.as_deref(), Some("premium"));
+            assert_eq!(
+                row.api_key_id.as_ref().map(ApiKeyId::as_str),
+                Some("key_123")
+            );
+            assert_eq!(row.connection_id, connection_id);
+            assert_eq!(row.tokens_prompt, Some(100));
+            assert_eq!(row.tokens_completion, Some(50));
+            assert_eq!(row.tokens_cache_read, Some(25));
+            assert_eq!(row.tokens_cache_creation, Some(10));
+            assert_eq!(row.tokens_reasoning, Some(5));
+            assert_eq!(row.ttft_ms, Some(150));
+            assert_eq!(row.latency_ms, 400);
+            assert_eq!(row.cost_usd, Some(0.0123));
+            assert_eq!(row.timestamp, timestamp(1));
+        });
+    }
+
+    #[test]
+    fn usage_record_preserves_null_optional_token_fields() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let mut saved = entry("ollama", "llama3", 1, Some(0.001));
+            saved.requested_tier = None;
+            saved.api_key_id = None;
+            saved.connection_id = None;
+            saved.tokens_cache_read = None;
+            saved.tokens_cache_creation = None;
+            saved.tokens_reasoning = None;
+            saved.ttft_ms = None;
+
+            repo.record(saved).await.expect("record");
+            let rows = repo
+                .list(UsageFilters::default(), Pagination::default())
+                .await
+                .expect("list");
+
+            assert_eq!(rows[0].requested_tier, None);
+            assert_eq!(rows[0].api_key_id, None);
+            assert_eq!(rows[0].connection_id, None);
+            assert_eq!(rows[0].tokens_cache_read, None);
+            assert_eq!(rows[0].tokens_cache_creation, None);
+            assert_eq!(rows[0].tokens_reasoning, None);
+            assert_eq!(rows[0].ttft_ms, None);
+        });
+    }
+
+    #[test]
+    fn usage_list_orders_by_timestamp_desc_and_paginates() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            for day in 1..=5 {
+                repo.record(entry("openai", "gpt-4o", day, Some(day as f64)))
+                    .await
+                    .expect("record");
+            }
+
+            let rows = repo
+                .list(
+                    UsageFilters::default(),
+                    Pagination {
+                        offset: 1,
+                        limit: 2,
+                    },
+                )
+                .await
+                .expect("list");
+
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].timestamp, timestamp(4));
+            assert_eq!(rows[1].timestamp, timestamp(3));
+        });
+    }
+
+    #[test]
+    fn usage_count_and_summary_apply_filters() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let mut openai = entry("openai", "gpt-4o", 1, Some(0.10));
+            openai.tokens_prompt = Some(200);
+            openai.tokens_completion = Some(80);
+            openai.tokens_cache_read = Some(30);
+            openai.tokens_cache_creation = Some(20);
+            openai.tokens_reasoning = Some(10);
+            openai.ttft_ms = Some(100);
+            openai.latency_ms = 300;
+            repo.record(openai).await.expect("openai 1");
+
+            let mut second = entry("openai", "gpt-4o-mini", 2, Some(0.20));
+            second.tokens_prompt = Some(300);
+            second.tokens_completion = Some(120);
+            second.ttft_ms = Some(200);
+            second.latency_ms = 500;
+            repo.record(second).await.expect("openai 2");
+
+            repo.record(entry("anthropic", "claude", 3, Some(0.30)))
+                .await
+                .expect("anthropic");
+
+            let filters = UsageFilters {
+                provider: Some(ProviderId::new("openai")),
+                start: Some(timestamp(1)),
+                end: Some(timestamp(2)),
+                ..UsageFilters::default()
+            };
+
+            assert_eq!(repo.count(filters.clone()).await.expect("count"), 2);
+            let UsageSummary {
+                total_requests,
+                total_prompt_tokens,
+                total_completion_tokens,
+                total_cache_read_tokens,
+                total_cache_creation_tokens,
+                total_reasoning_tokens,
+                avg_ttft_ms,
+                avg_latency_ms,
+            } = repo.summary(filters).await.expect("summary");
+
+            assert_eq!(total_requests, 2);
+            assert_eq!(total_prompt_tokens, 500);
+            assert_eq!(total_completion_tokens, 200);
+            assert_eq!(total_cache_read_tokens, 55);
+            assert_eq!(total_cache_creation_tokens, 30);
+            assert_eq!(total_reasoning_tokens, 15);
+            assert_eq!(avg_ttft_ms, Some(150.0));
+            assert_eq!(avg_latency_ms, 400.0);
+        });
+    }
+
+    #[test]
+    fn usage_cost_breakdown_groups_by_provider_model_and_api_key() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let mut first = entry("openai", "gpt-4o", 1, Some(0.10));
+            first.api_key_id = Some(ApiKeyId::new("key_a"));
+            repo.record(first).await.expect("first");
+
+            let mut second = entry("openai", "gpt-4o", 2, Some(0.20));
+            second.api_key_id = Some(ApiKeyId::new("key_a"));
+            repo.record(second).await.expect("second");
+
+            let mut third = entry("anthropic", "claude", 3, Some(0.30));
+            third.api_key_id = Some(ApiKeyId::new("key_b"));
+            repo.record(third).await.expect("third");
+
+            let mut unknown_cost = entry("openai", "gpt-4o-mini", 4, None);
+            unknown_cost.api_key_id = None;
+            repo.record(unknown_cost).await.expect("unknown cost");
+
+            let CostBreakdown {
+                total_cost_usd,
+                known_cost_entries,
+                unknown_cost_entries,
+                by_provider,
+                by_model,
+                by_api_key,
+            } = repo
+                .cost_breakdown(UsageFilters::default())
+                .await
+                .expect("cost");
+
+            assert_eq!(total_cost_usd, 0.60);
+            assert_eq!(known_cost_entries, 3);
+            assert_eq!(unknown_cost_entries, 1);
+            assert_float_eq(
+                *by_provider.get(&ProviderId::new("openai")).expect("openai"),
+                0.30,
+            );
+            assert_float_eq(
+                *by_provider
+                    .get(&ProviderId::new("anthropic"))
+                    .expect("anthropic"),
+                0.30,
+            );
+            assert_float_eq(
+                *by_model.get(&ModelId::new("gpt-4o")).expect("gpt-4o"),
+                0.30,
+            );
+            assert_float_eq(
+                *by_model.get(&ModelId::new("claude")).expect("claude"),
+                0.30,
+            );
+            assert_float_eq(
+                *by_api_key.get(&ApiKeyId::new("key_a")).expect("key_a"),
+                0.30,
+            );
+            assert_float_eq(
+                *by_api_key.get(&ApiKeyId::new("key_b")).expect("key_b"),
+                0.30,
+            );
+            assert!(!by_api_key.contains_key(&ApiKeyId::new("")));
+        });
+    }
+
+    #[test]
+    fn cost_breakdown_completeness_respects_connection_and_time_filters() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let first_connection = ConnectionId::new();
+            let second_connection = ConnectionId::new();
+
+            let mut known_zero = entry("openai", "gpt-4o", 1, Some(0.0));
+            known_zero.connection_id = Some(first_connection);
+            repo.record(known_zero).await.expect("known zero");
+
+            let mut unknown = entry("openai", "gpt-4o", 2, None);
+            unknown.connection_id = Some(first_connection);
+            repo.record(unknown).await.expect("unknown");
+
+            let mut outside_connection = entry("openai", "gpt-4o", 3, Some(0.5));
+            outside_connection.connection_id = Some(second_connection);
+            repo.record(outside_connection)
+                .await
+                .expect("outside connection");
+
+            let filtered = repo
+                .cost_breakdown(UsageFilters {
+                    connection_id: Some(first_connection),
+                    start: Some(timestamp(1)),
+                    end: Some(timestamp(2)),
+                    ..UsageFilters::default()
+                })
+                .await
+                .expect("filtered cost");
+            assert_eq!(filtered.total_cost_usd, 0.0);
+            assert_eq!(filtered.known_cost_entries, 1);
+            assert_eq!(filtered.unknown_cost_entries, 1);
+
+            let empty = repo
+                .cost_breakdown(UsageFilters {
+                    start: Some(timestamp(5)),
+                    ..UsageFilters::default()
+                })
+                .await
+                .expect("empty cost");
+            assert_eq!(empty.total_cost_usd, 0.0);
+            assert_eq!(empty.known_cost_entries, 0);
+            assert_eq!(empty.unknown_cost_entries, 0);
+        });
+    }
+
+    #[test]
+    fn usage_delete_older_than_removes_expired_rows() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let mut expired = entry("openai", "gpt-4o", 1, Some(0.10));
+            expired.timestamp = Utc::now() - Duration::days(120);
+            repo.record(expired).await.expect("expired");
+
+            let mut retained = entry("openai", "gpt-4o", 2, Some(0.20));
+            retained.timestamp = Utc::now() - Duration::days(30);
+            repo.record(retained).await.expect("retained");
+
+            let deleted = repo.delete_older_than(90).await.expect("delete");
+            assert_eq!(deleted, 1);
+            assert_eq!(repo.count(UsageFilters::default()).await.expect("count"), 1);
+        });
+    }
+
+    fn quota_observation(provider: &str, connection_id: Option<ConnectionId>) -> QuotaObservation {
+        QuotaObservation {
+            provider_id: "openai".to_string(),
+            provider: ProviderId::new(provider),
+            connection_id,
+            metric: "requests".to_string(),
+            source: "x-ratelimit-remaining-requests".to_string(),
+            scope: Some("project".to_string()),
+            window: Some("1m".to_string()),
+            limit: Some(100.0),
+            remaining: Some(73.0),
+            reset_at: Some(timestamp(3)),
+            // 7.66 seconds as reported by fractional-duration headers such as Groq's.
+            reset_after_milliseconds: Some(7_660),
+            observed_at: timestamp(2),
+        }
+    }
+
+    #[test]
+    fn quota_rows_canonicalize_aliases_and_case_variants() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            for stored in ["ollamacloud", "OLLAMA-CLOUD"] {
+                let mut observation = quota_observation(stored, None);
+                observation.provider_id = stored.to_string();
+                repo.record_observations(vec![observation]).await.unwrap();
+            }
+            repo.shutdown().await.unwrap();
+            let rows = repo.list_observations(None).await.unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.provider_id == "ollama-cloud"));
+        });
+    }
+
+    #[test]
+    fn shutdown_drains_accepted_quota_batches_before_returning() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let observation = quota_observation("openai-runtime", None);
+            repo.record_observations(vec![observation.clone()])
+                .await
+                .expect("enqueue quota batch");
+
+            repo.shutdown().await.expect("shutdown quota writer");
+
+            let rows = repo.list_observations(None).await.expect("list quota");
+            assert_eq!(rows, vec![observation]);
+            assert!(repo.quota_observation_sender.lock().unwrap().is_none());
+            assert!(repo.quota_observation_worker.lock().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn quota_observation_round_trips_values_nulls_and_runtime_identity() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+            let mut expected = quota_observation("openai-runtime-a", Some(connection));
+            expected.scope = None;
+            expected.remaining = None;
+            let second = quota_observation("openai-runtime-b", None);
+            repo.record_observations(vec![expected.clone(), second.clone()])
+                .await
+                .expect("record response batch");
+
+            wait_for_quota_rows(&repo, 2).await;
+
+            let rows = repo.list_observations(None).await.expect("list quota");
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[1], expected);
+            assert_eq!(rows[1].provider, ProviderId::new("openai-runtime-a"));
+            assert_eq!(rows[1].connection_id, Some(connection));
+            assert_eq!(rows[1].scope, None);
+            assert_eq!(rows[1].remaining, None);
+            assert_eq!(rows[1].reset_at, Some(timestamp(3)));
+            assert_eq!(rows[1].reset_after_milliseconds, Some(7_660));
+
+            let filtered = repo
+                .list_observations(Some(ProviderId::new("openai-runtime-b")))
+                .await
+                .expect("filter runtime");
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].provider, ProviderId::new("openai-runtime-b"));
+            assert_eq!(
+                repo.count(UsageFilters::default())
+                    .await
+                    .expect("usage count"),
+                0,
+                "upstream quota capture must not create local usage history"
+            );
+        });
+    }
+
+    #[test]
+    fn latest_observations_skips_old_rows_before_applying_series_limit() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let chatty_connection = ConnectionId::new();
+            let other_connection = ConnectionId::new();
+            let mut observations = Vec::new();
+
+            for day in 1..=8 {
+                let mut old = quota_observation("openai-runtime", Some(chatty_connection));
+                old.observed_at = timestamp(day);
+                old.remaining = Some(day as f64);
+                observations.push(old);
+            }
+            let mut newest = quota_observation("openai-runtime", Some(chatty_connection));
+            newest.observed_at = timestamp(9);
+            newest.remaining = Some(0.0);
+            observations.push(newest);
+            let mut other = quota_observation("openai-runtime", Some(other_connection));
+            other.observed_at = timestamp(2);
+            other.remaining = Some(12.0);
+            observations.push(other);
+
+            repo.record_observations(observations)
+                .await
+                .expect("record quota history");
+            wait_for_quota_rows(&repo, 10).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery {
+                    connection_ids: vec![chatty_connection, other_connection],
+                    limit: 2,
+                    ..Default::default()
+                })
+                .await
+                .expect("bounded latest series");
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().any(|row| {
+                row.connection_id == Some(chatty_connection) && row.remaining == Some(0.0)
+            }));
+            assert!(rows.iter().any(|row| {
+                row.connection_id == Some(other_connection) && row.remaining == Some(12.0)
+            }));
+        });
+    }
+
+    #[test]
+    fn aliased_provider_ids_are_canonicalized_when_reading_observations() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+
+            let mut legacy = quota_observation("legacy-runtime", Some(connection));
+            legacy.provider_id = "ollamacloud".to_string();
+            repo.record_observations(vec![legacy])
+                .await
+                .expect("record legacy observation");
+            wait_for_quota_rows(&repo, 1).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![connection]))
+                .await
+                .expect("latest quota observations");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].provider_id, "ollama-cloud",
+                "an aliased stored spelling must resolve to the canonical descriptor id"
+            );
+        });
+    }
+
+    #[test]
+    fn latest_observations_returns_the_newest_series_per_connection() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let first = ConnectionId::new();
+            let second = ConnectionId::new();
+
+            let mut older = quota_observation("openai-runtime", Some(first));
+            older.observed_at = timestamp(1);
+            older.remaining = Some(0.0);
+            let mut newer = quota_observation("openai-runtime", Some(first));
+            newer.observed_at = timestamp(5);
+            newer.remaining = Some(11.0);
+            let other_connection = quota_observation("openai-runtime", Some(second));
+
+            repo.record_observations(vec![older, newer, other_connection])
+                .await
+                .expect("record quota batch");
+            wait_for_quota_rows(&repo, 3).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![first]))
+                .await
+                .expect("latest quota observations");
+            assert_eq!(rows.len(), 1, "one series per connection is enough");
+            assert_eq!(rows[0].remaining, Some(11.0));
+            assert_eq!(rows[0].observed_at, timestamp(5));
+            assert_eq!(rows[0].connection_id, Some(first));
+
+            let other_rows = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![second]))
+                .await
+                .expect("latest quota observations");
+            assert_eq!(other_rows.len(), 1);
+            assert_eq!(other_rows[0].connection_id, Some(second));
+            assert_eq!(other_rows[0].remaining, Some(73.0));
+
+            let unknown_connection = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![
+                    ConnectionId::new(),
+                ]))
+                .await
+                .expect("latest quota observations");
+            assert!(
+                unknown_connection.is_empty(),
+                "a connection without evidence yields no rows"
+            );
+        });
+    }
+
+    #[test]
+    fn latest_observations_keeps_each_runtime_series_independent() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+            let mut openai = quota_observation("openai-runtime", Some(connection));
+            openai.observed_at = timestamp(2);
+            openai.remaining = Some(0.0);
+            let mut anthropic = quota_observation("anthropic-runtime", Some(connection));
+            anthropic.observed_at = timestamp(3);
+            anthropic.remaining = Some(50.0);
+
+            repo.record_observations(vec![openai, anthropic])
+                .await
+                .expect("record observations for both runtimes");
+            wait_for_quota_rows(&repo, 2).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery {
+                    connection_ids: vec![connection],
+                    provider: Some(ProviderId::new("openai-runtime")),
+                    ..Default::default()
+                })
+                .await
+                .expect("read the requested runtime series");
+
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].provider, ProviderId::new("openai-runtime"));
+            assert_eq!(rows[0].remaining, Some(0.0));
+            assert_eq!(rows[0].observed_at, timestamp(2));
+        });
+    }
+
+    #[test]
+    fn late_older_observation_does_not_replace_latest_series_row() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+            let mut newer = quota_observation("openai-runtime", Some(connection));
+            newer.observed_at = timestamp(8);
+            newer.remaining = Some(8.0);
+            repo.record_observations(vec![newer])
+                .await
+                .expect("record newer");
+            wait_for_quota_rows(&repo, 1).await;
+
+            let mut late_older = quota_observation("openai-runtime", Some(connection));
+            late_older.observed_at = timestamp(3);
+            late_older.remaining = Some(3.0);
+            repo.record_observations(vec![late_older])
+                .await
+                .expect("record late older observation");
+            wait_for_quota_rows(&repo, 2).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![connection]))
+                .await
+                .expect("read latest series row");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].remaining, Some(8.0));
+            assert_eq!(rows[0].observed_at, timestamp(8));
+        });
+    }
+
+    #[test]
+    fn retention_removes_latest_series_entry_before_expiring_its_observation() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+            let mut expired_latest = quota_observation("openai-runtime", Some(connection));
+            expired_latest.observed_at = Utc.with_ymd_and_hms(2000, 1, 1, 0, 0, 0).unwrap();
+            repo.record_observations(vec![expired_latest])
+                .await
+                .expect("record expired observation");
+            wait_for_quota_rows(&repo, 1).await;
+
+            assert_eq!(
+                repo.delete_quota_observations_older_than(1).await.unwrap(),
+                1
+            );
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery::for_connections(vec![connection]))
+                .await
+                .expect("read after retention");
+            assert!(
+                rows.is_empty(),
+                "retention must remove its latest-series entry"
+            );
+        });
+    }
+
+    #[test]
+    fn latest_observations_filters_by_provider_metric_and_source() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let connection = ConnectionId::new();
+            let mut openai = quota_observation("openai-runtime", Some(connection));
+            openai.source = "response_headers".to_string();
+            let mut anthropic = quota_observation("anthropic-runtime", Some(connection));
+            anthropic.source = "response_headers".to_string();
+
+            repo.record_observations(vec![openai, anthropic])
+                .await
+                .expect("record quota batch");
+            wait_for_quota_rows(&repo, 2).await;
+
+            let rows = repo
+                .latest_observations(&QuotaObservationQuery {
+                    connection_ids: vec![connection],
+                    provider: Some(ProviderId::new("openai-runtime")),
+                    metric: Some("requests".to_string()),
+                    source: Some("response_headers".to_string()),
+                    limit: 10,
+                })
+                .await
+                .expect("latest quota observations");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].provider, ProviderId::new("openai-runtime"));
+        });
+    }
+
+    #[test]
+    fn quota_observation_queue_drops_whole_batch_when_full() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let accepted = vec![quota_observation("first", None)];
+        let dropped = vec![
+            quota_observation("second-a", None),
+            quota_observation("second-b", None),
+        ];
+
+        assert!(enqueue_quota_observation_batch(&sender, accepted.clone()));
+        assert!(!enqueue_quota_observation_batch(&sender, dropped));
+        assert_eq!(receiver.try_recv().expect("accepted batch"), accepted);
+        assert!(receiver.try_recv().is_err());
+
+        drop(receiver);
+        assert!(!enqueue_quota_observation_batch(
+            &sender,
+            vec![quota_observation("closed", None)]
+        ));
+    }
+
+    #[test]
+    fn quota_writer_failure_does_not_block_later_batches() {
+        let file = tempfile::NamedTempFile::new().expect("temporary database");
+        let db_path = file.path().to_string_lossy().to_string();
+        db_migration::run_migrations(&db_path).expect("migrations");
+        let worker_conn = Connection::open(file.path()).expect("worker connection");
+        let inspect_conn = Connection::open(file.path()).expect("inspection connection");
+        let (sender, receiver) = mpsc::channel(4);
+        let worker = std::thread::spawn(move || quota_observation_worker(worker_conn, receiver));
+
+        let mut invalid = quota_observation("invalid", None);
+        invalid.reset_after_milliseconds = Some(u64::MAX);
+        sender
+            .try_send(vec![invalid])
+            .expect("enqueue invalid batch");
+        sender
+            .try_send(vec![quota_observation("valid", None)])
+            .expect("enqueue valid batch");
+        drop(sender);
+
+        assert_eq!(worker.join().expect("worker exits"), 1);
+        let count: i64 = inspect_conn
+            .query_row(
+                "SELECT COUNT(*) FROM provider_quota_observations",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count persisted observations");
+        assert_eq!(count, 1, "valid batch persists after failed batch");
+        let provider: String = inspect_conn
+            .query_row(
+                "SELECT provider_runtime_id FROM provider_quota_observations",
+                [],
+                |row| row.get(0),
+            )
+            .expect("valid provider was persisted");
+        assert_eq!(provider, "valid");
+    }
+
+    #[test]
+    fn v6_migration_adds_isolated_quota_storage() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            let conn = repo.conn.lock().await;
+            let table_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'provider_quota_observations'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("quota table exists");
+            let usage_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name = 'usage_history'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("usage table exists");
+            assert_eq!(table_count, 1);
+            assert_eq!(usage_count, 1);
+        });
+    }
+
+    #[test]
+    fn quota_retention_deletes_only_expired_quota_rows() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            repo.record_observation(quota_observation("openai", None))
+                .await
+                .expect("old quota");
+            let mut recent_quota = quota_observation("openai", None);
+            recent_quota.observed_at = Utc::now();
+            repo.record_observation(recent_quota)
+                .await
+                .expect("recent quota");
+            wait_for_quota_rows(&repo, 2).await;
+
+            let mut old_usage = entry("openai", "gpt-4o", 1, Some(0.1));
+            old_usage.timestamp = Utc::now() - Duration::days(120);
+            repo.record(old_usage).await.expect("old usage");
+
+            assert_eq!(
+                repo.delete_quota_observations_older_than(90).await.unwrap(),
+                1
+            );
+            assert_eq!(repo.list_observations(None).await.unwrap().len(), 1);
+            assert_eq!(repo.count(UsageFilters::default()).await.unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn quota_retention_batches_large_expired_backlog_without_touching_usage() {
+        runtime().block_on(async {
+            let (_db_dir, repo) = usage_repo();
+            // 2500 expired rows force at least three 1000-row batches.
+            let mut quota_rows = Vec::with_capacity(2510);
+            for _ in 0..2500 {
+                let mut expired = quota_observation("openai", None);
+                expired.observed_at = Utc::now() - Duration::days(120);
+                quota_rows.push(expired);
+            }
+            // Recent rows must survive retention.
+            for _ in 0..10 {
+                let mut recent = quota_observation("openai", None);
+                recent.observed_at = Utc::now();
+                quota_rows.push(recent);
+            }
+            // Seed a large fixture directly in one transaction; asynchronous enqueue is
+            // covered by the round-trip test above, while this test targets retention.
+            let conn = repo.conn.lock().await;
+            persist_quota_observations(&conn, &quota_rows).expect("seed quota rows");
+            drop(conn);
+            // Seed usage_history on both sides of the cutoff; retention must not touch it.
+            let mut old_usage = entry("openai", "gpt-4o", 1, Some(0.1));
+            old_usage.timestamp = Utc::now() - Duration::days(120);
+            repo.record(old_usage).await.expect("old usage");
+            let mut fresh_usage = entry("openai", "gpt-4o", 2, Some(0.2));
+            fresh_usage.timestamp = Utc::now();
+            repo.record(fresh_usage).await.expect("fresh usage");
+
+            let deleted = repo
+                .delete_quota_observations_older_than(90)
+                .await
+                .expect("batched quota retention");
+            assert_eq!(deleted, 2500);
+            assert_eq!(repo.list_observations(None).await.unwrap().len(), 10);
+            assert_eq!(repo.count(UsageFilters::default()).await.unwrap(), 2);
+        });
+    }
+}
+
+#[cfg(test)]
+mod audit_record_tests {
+    use super::*;
+    use rook_core::{AuditEntry, ModelId, RequestStatus, TokenUsage};
+    use shared_kernel::{ComboId, ProviderId, RequestId};
+
+    const CONNECTION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime")
+    }
+
+    fn audit_store() -> (tempfile::TempDir, std::path::PathBuf, SqliteAudit) {
+        let directory = tempfile::tempdir().expect("temporary test directory");
+        let db_path = directory.path().join("audit.db");
+        let store = SqliteAudit::new(&db_path).expect("audit store");
+        (directory, db_path, store)
+    }
+
+    fn fixed_timestamp() -> DateTime<Utc> {
+        "2026-06-01T11:00:00+00:00"
+            .parse::<DateTime<Utc>>()
+            .expect("fixed timestamp")
+    }
+
+    fn entry(status: RequestStatus, usage: Option<TokenUsage>) -> AuditEntry {
+        AuditEntry {
+            request_id: RequestId::new(),
+            provider: ProviderId::new("openai-primary"),
+            model: ModelId::new("gpt-4o"),
+            status,
+            usage,
+            latency_ms: 42,
+            timestamp: fixed_timestamp(),
+            combo_id: None,
+            combo_step_index: None,
+            connection_id: None,
+            provider_runtime_id: None,
+        }
+    }
+
+    fn token_usage() -> TokenUsage {
+        TokenUsage {
+            prompt_tokens: 11,
+            completion_tokens: 7,
+            total_tokens: 18,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            reasoning_tokens: None,
+            estimated_cost_usd: Some(0.25),
+        }
+    }
+
+    fn stored_row(
+        db_path: &std::path::Path,
+    ) -> rusqlite::Result<(String, i64, i64, i64, Option<f64>)> {
+        let conn = Connection::open(db_path)?;
+        conn.query_row(
+            "SELECT status, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd
+             FROM audit ORDER BY id LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<f64>>(4)?,
+                ))
+            },
+        )
+    }
+
+    #[test]
+    fn record_persists_token_usage_columns() {
+        runtime().block_on(async {
+            let (_directory, db_path, store) = audit_store();
+            store
+                .record(entry(RequestStatus::Success, Some(token_usage())))
+                .await
+                .expect("record audit entry");
+
+            let (status, prompt, completion, total, cost) =
+                stored_row(&db_path).expect("read stored audit row");
+            assert_eq!(status, "success");
+            assert_eq!(prompt, 11);
+            assert_eq!(completion, 7);
+            assert_eq!(total, 18);
+            assert_eq!(cost, Some(0.25));
+        });
+    }
+
+    #[test]
+    fn record_defaults_token_columns_when_usage_is_absent() {
+        runtime().block_on(async {
+            let (_directory, db_path, store) = audit_store();
+            store
+                .record(entry(RequestStatus::Failure, None))
+                .await
+                .expect("record audit entry");
+
+            let (status, prompt, completion, total, cost) =
+                stored_row(&db_path).expect("read stored audit row");
+            assert_eq!(status, "failure");
+            assert_eq!(prompt, 0);
+            assert_eq!(completion, 0);
+            assert_eq!(total, 0);
+            assert_eq!(cost, None);
+        });
+    }
+
+    #[test]
+    fn record_maps_every_request_status_to_its_stored_string() {
+        runtime().block_on(async {
+            for (status, expected) in [
+                (RequestStatus::Success, "success"),
+                (RequestStatus::Failure, "failure"),
+                (RequestStatus::RateLimited, "rate_limited"),
+                (RequestStatus::Timeout, "timeout"),
+            ] {
+                let (_directory, db_path, store) = audit_store();
+                store
+                    .record(entry(status, None))
+                    .await
+                    .expect("record audit entry");
+                let (stored, _, _, _, _) = stored_row(&db_path).expect("read stored audit row");
+                assert_eq!(stored, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn record_persists_combo_and_connection_context() {
+        runtime().block_on(async {
+            let (_directory, db_path, store) = audit_store();
+            let mut entry = entry(RequestStatus::Success, None);
+            entry.combo_id = Some(ComboId::new());
+            entry.combo_step_index = Some(2);
+            entry.connection_id =
+                Some(ConnectionId::parse_str(CONNECTION_ID).expect("connection id"));
+            entry.provider_runtime_id = Some(ProviderId::new("openai-primary"));
+            let combo_id = entry.combo_id.expect("combo id").to_string();
+            store.record(entry).await.expect("record audit entry");
+
+            let conn = Connection::open(&db_path).expect("open audit database");
+            let (stored_combo, step, connection, runtime_id): (
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+                Option<String>,
+            ) = conn
+                .query_row(
+                    "SELECT combo_id, combo_step_index, connection_id, provider_runtime_id
+                     FROM audit ORDER BY id LIMIT 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .expect("read stored audit row");
+            assert_eq!(stored_combo.as_deref(), Some(combo_id.as_str()));
+            assert_eq!(step, Some(2));
+            assert_eq!(connection.as_deref(), Some(CONNECTION_ID));
+            assert_eq!(runtime_id.as_deref(), Some("openai-primary"));
+        });
+    }
+
+    #[test]
+    fn new_is_idempotent_for_an_existing_audit_table() {
+        let (_directory, db_path, _store) = audit_store();
+        let reopened = SqliteAudit::new(&db_path).expect("reopen audit store");
+        runtime().block_on(async {
+            reopened
+                .record(entry(RequestStatus::Success, None))
+                .await
+                .expect("record audit entry");
+        });
+        let (status, _, _, _, _) = stored_row(&db_path).expect("read stored audit row");
+        assert_eq!(status, "success");
+    }
+}
+
+#[cfg(test)]
+mod quota_row_mapping_tests {
+    use super::*;
+    use rusqlite::types::{Type, Value};
+
+    const STORED_COLUMNS: &str =
+        "provider_kind, provider_runtime_id, connection_id, metric, source, \
+         scope, window, quota_limit, remaining, reset_at, reset_after_milliseconds, observed_at";
+
+    const BOUND_COLUMNS: &str = "?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12";
+
+    const CONNECTION_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    /// One row of `provider_quota_observations`, mirroring the stored schema.
+    struct Fixture {
+        provider_kind: String,
+        provider_runtime_id: String,
+        connection_id: Option<String>,
+        metric: String,
+        source: String,
+        scope: Option<String>,
+        window: Option<String>,
+        limit: Option<f64>,
+        remaining: Option<f64>,
+        reset_at: Option<String>,
+        reset_after_milliseconds: Option<i64>,
+        observed_at: String,
+    }
+
+    fn base_fixture() -> Fixture {
+        Fixture {
+            provider_kind: "openai".to_string(),
+            provider_runtime_id: "openai-primary".to_string(),
+            connection_id: Some(CONNECTION_ID.to_string()),
+            metric: "requests".to_string(),
+            source: "headers".to_string(),
+            scope: Some("account".to_string()),
+            window: Some("daily".to_string()),
+            limit: Some(100.0),
+            remaining: Some(42.5),
+            reset_at: Some("2026-06-01T12:00:00+00:00".to_string()),
+            reset_after_milliseconds: Some(60_000),
+            observed_at: "2026-06-01T11:00:00+00:00".to_string(),
+        }
+    }
+
+    fn migrated_connection() -> (tempfile::TempDir, Connection) {
+        let directory = tempfile::tempdir().expect("temporary test directory");
+        let db_path = directory.path().join("audit.db");
+        let db_path_str = db_path.to_string_lossy().into_owned();
+        db_migration::run_migrations(&db_path_str).expect("migrations");
+        let conn = Connection::open(&db_path).expect("open migrated database");
+        (directory, conn)
+    }
+
+    fn insert(conn: &Connection, fixture: &Fixture) {
+        conn.execute(
+            "INSERT INTO provider_quota_observations (
+                provider_kind, provider_runtime_id, connection_id, metric, source,
+                scope, window, quota_limit, remaining, reset_at,
+                reset_after_milliseconds, observed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                fixture.provider_kind,
+                fixture.provider_runtime_id,
+                fixture.connection_id,
+                fixture.metric,
+                fixture.source,
+                fixture.scope,
+                fixture.window,
+                fixture.limit,
+                fixture.remaining,
+                fixture.reset_at,
+                fixture.reset_after_milliseconds,
+                fixture.observed_at,
+            ],
+        )
+        .expect("insert quota observation");
+    }
+
+    fn map_stored_row(conn: &Connection) -> rusqlite::Result<QuotaObservation> {
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {STORED_COLUMNS} FROM provider_quota_observations ORDER BY id LIMIT 1"
+            ))
+            .expect("prepare stored quota observation select");
+        stmt.query_row([], map_quota_observation_row)
+    }
+
+    fn map_bound_row(conn: &Connection, values: &[Value]) -> rusqlite::Result<QuotaObservation> {
+        let mut stmt = conn
+            .prepare(&format!("SELECT {BOUND_COLUMNS}"))
+            .expect("prepare bound quota observation select");
+        stmt.query_row(
+            rusqlite::params_from_iter(values.iter()),
+            map_quota_observation_row,
+        )
+    }
+
+    fn bound_values(fixture: &Fixture) -> Vec<Value> {
+        vec![
+            Value::Text(fixture.provider_kind.clone()),
+            Value::Text(fixture.provider_runtime_id.clone()),
+            match &fixture.connection_id {
+                Some(id) => Value::Text(id.clone()),
+                None => Value::Null,
+            },
+            Value::Text(fixture.metric.clone()),
+            Value::Text(fixture.source.clone()),
+            match &fixture.scope {
+                Some(scope) => Value::Text(scope.clone()),
+                None => Value::Null,
+            },
+            match &fixture.window {
+                Some(window) => Value::Text(window.clone()),
+                None => Value::Null,
+            },
+            match fixture.limit {
+                Some(limit) => Value::Real(limit),
+                None => Value::Null,
+            },
+            match fixture.remaining {
+                Some(remaining) => Value::Real(remaining),
+                None => Value::Null,
+            },
+            match &fixture.reset_at {
+                Some(reset_at) => Value::Text(reset_at.clone()),
+                None => Value::Null,
+            },
+            match fixture.reset_after_milliseconds {
+                Some(milliseconds) => Value::Integer(milliseconds),
+                None => Value::Null,
+            },
+            Value::Text(fixture.observed_at.clone()),
+        ]
+    }
+
+    fn expect_invalid_column_type(
+        result: rusqlite::Result<QuotaObservation>,
+        expected_index: usize,
+        expected_name: &str,
+        expected_type: Type,
+    ) {
+        match result {
+            Err(rusqlite::Error::InvalidColumnType(index, name, column_type)) => {
+                assert_eq!(index, expected_index);
+                assert_eq!(name, expected_name);
+                assert_eq!(column_type, expected_type);
+            }
+            Err(other) => panic!("expected InvalidColumnType, got {other:?}"),
+            Ok(observation) => panic!("expected a mapping error, got {observation:?}"),
+        }
+    }
+
+    #[test]
+    fn map_quota_observation_row_reads_every_column() {
+        let (_directory, conn) = migrated_connection();
+        insert(&conn, &base_fixture());
+
+        let observation = map_stored_row(&conn).expect("map quota observation");
+        assert_eq!(observation.provider_id, "openai");
+        assert_eq!(observation.provider, ProviderId::new("openai-primary"));
+        assert_eq!(
+            observation.connection_id,
+            Some(ConnectionId::parse_str(CONNECTION_ID).expect("valid connection id"))
+        );
+        assert_eq!(observation.metric, "requests");
+        assert_eq!(observation.source, "headers");
+        assert_eq!(observation.scope.as_deref(), Some("account"));
+        assert_eq!(observation.window.as_deref(), Some("daily"));
+        assert_eq!(observation.limit, Some(100.0));
+        assert_eq!(observation.remaining, Some(42.5));
+        assert_eq!(
+            observation.reset_at,
+            Some(
+                DateTime::parse_from_rfc3339("2026-06-01T12:00:00+00:00")
+                    .expect("valid reset timestamp")
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(observation.reset_after_milliseconds, Some(60_000));
+        assert_eq!(
+            observation.observed_at,
+            DateTime::parse_from_rfc3339("2026-06-01T11:00:00+00:00")
+                .expect("valid observed timestamp")
+                .with_timezone(&Utc)
+        );
+    }
+
+    #[test]
+    fn map_quota_observation_row_maps_null_optional_columns_to_none() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.connection_id = None;
+        fixture.scope = None;
+        fixture.window = None;
+        fixture.limit = None;
+        fixture.remaining = None;
+        fixture.reset_at = None;
+        fixture.reset_after_milliseconds = None;
+        insert(&conn, &fixture);
+
+        let observation = map_stored_row(&conn).expect("map quota observation");
+        assert!(observation.connection_id.is_none());
+        assert!(observation.scope.is_none());
+        assert!(observation.window.is_none());
+        assert!(observation.limit.is_none());
+        assert!(observation.remaining.is_none());
+        assert!(observation.reset_at.is_none());
+        assert!(observation.reset_after_milliseconds.is_none());
+        assert_eq!(observation.metric, "requests");
+        assert_eq!(observation.provider_id, "openai");
+    }
+
+    #[test]
+    fn map_quota_observation_row_resolves_legacy_provider_spellings() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.provider_kind = "azureopenai".to_string();
+        insert(&conn, &fixture);
+
+        let observation = map_stored_row(&conn).expect("map quota observation");
+        assert_eq!(observation.provider_id, "azure-openai");
+    }
+
+    #[test]
+    fn map_quota_observation_row_rejects_an_unknown_provider() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.provider_kind = "not-a-provider".to_string();
+
+        expect_invalid_column_type(
+            map_bound_row(&conn, &bound_values(&fixture)),
+            0,
+            "provider_kind",
+            Type::Text,
+        );
+    }
+
+    #[test]
+    fn map_quota_observation_row_rejects_a_malformed_connection_id() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.connection_id = Some("not-a-uuid".to_string());
+
+        expect_invalid_column_type(
+            map_bound_row(&conn, &bound_values(&fixture)),
+            2,
+            "connection_id",
+            Type::Text,
+        );
+    }
+
+    #[test]
+    fn map_quota_observation_row_rejects_a_malformed_reset_at() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.reset_at = Some("not-a-timestamp".to_string());
+
+        expect_invalid_column_type(
+            map_bound_row(&conn, &bound_values(&fixture)),
+            9,
+            "reset_at",
+            Type::Text,
+        );
+    }
+
+    #[test]
+    fn map_quota_observation_row_rejects_a_malformed_observed_at() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.observed_at = "not-a-timestamp".to_string();
+
+        expect_invalid_column_type(
+            map_bound_row(&conn, &bound_values(&fixture)),
+            11,
+            "observed_at",
+            Type::Text,
+        );
+    }
+
+    #[test]
+    fn map_quota_observation_row_rejects_a_negative_reset_duration() {
+        let (_directory, conn) = migrated_connection();
+        let mut fixture = base_fixture();
+        fixture.reset_after_milliseconds = Some(-1);
+
+        expect_invalid_column_type(
+            map_bound_row(&conn, &bound_values(&fixture)),
+            10,
+            "reset_after_milliseconds",
+            Type::Integer,
+        );
+    }
+}

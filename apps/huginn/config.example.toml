@@ -1,0 +1,55 @@
+# Copy to ~/.cortex/huginn/config.toml, or use --config.
+provider = "openai" # "mock" for an offline diagnostic
+base_url = "http://127.0.0.1:8000/v1"
+# Required for this local HTTP example; defaults to false. Never permits LAN HTTP.
+# HTTPS uses normal certificate validation. Use literal 127.0.0.1 or [::1], not DNS.
+allow_loopback_http = true
+model = "your-tool-capable-model"
+api_key_env = "HUGINN_API_KEY" # empty string disables authentication
+# Only HUGINN_API_KEY falls back to legacy AGENT_API_KEY when unavailable.
+# db = "/absolute/path/to/sessions.db" # default: ~/.cortex/huginn/sessions.db
+timeout_secs = 120
+tool_timeout_secs = 60
+max_iterations = 20
+# Optional global context-window override. Omit to use adapter, catalog, or
+# conservative fallback limits for the selected model.
+context_tokens = 32768
+max_output_tokens = 4096
+# Optional fixed headroom. Omit to use max(10% of the window, 2048) tokens.
+# context_headroom_tokens = 2048
+
+# Optional per-model override. Uncomment the entire section to activate it.
+# [model_limits."openai/gpt-4o"]
+# context_window = 128000
+# max_output_tokens = 16384
+
+# Launch and each remote call require approval. On macOS, run_shell always uses
+# the required Seatbelt sandbox; it has no opt-out. The sandbox denies network
+# access and limits shell file access to its workspace. Seatbelt is deprecated
+# by Apple and may change or become unavailable. Other platforms do not have
+# equivalent isolation from this feature. Native tools and MCP are not covered.
+# Use an absolute executable path; the child environment is explicitly configured.
+# [[mcp]]
+# name = "local"
+# command = "/absolute/path/to/mcp-server"
+# args = ["--stdio"]
+# env = { PATH = "/usr/local/bin:/usr/bin:/bin" }
+# env_from = { SERVICE_TOKEN = "MY_SERVICE_TOKEN" }
+
+# Optional TUI preferences. The settings dialog (open with `/settings`)
+# writes the user's choices here on Enter and discards on Esc. Defaults
+# are shown below. v1 is shell + persistence only — none of these values
+# are wired into their runtime subsystems yet.
+# [ui.theme]
+# name = "one-dark"
+# [ui.sound]
+# bell = false
+# [ui.toasts]
+# level = "info"   # info | warn | error
+# duration_secs = 3 # 3 | 5 | 10 | off (0)
+# [ui.indicators]
+# scrollbar = true
+# breadcrumbs = true
+# line_numbers = true
+# [ui.integrations]
+# entries = []

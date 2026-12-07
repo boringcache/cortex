@@ -1,0 +1,14 @@
+change: providers-ui-3-screen-refactor
+current_phase: archive
+completed:
+  - init
+  - explore
+  - propose
+  - spec
+  - design
+  - tasks
+  - apply
+  - verify
+  - archive
+next: null
+updated: 2026-06-06

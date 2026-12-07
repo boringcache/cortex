@@ -1,0 +1,17 @@
+[package]
+name = "models-catalog"
+version = "0.0.1"
+edition = "2021"
+
+[dependencies]
+rook-core = { path = "../../domain/rook-core" }
+
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

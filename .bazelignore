@@ -1,0 +1,12 @@
+# Directories excluded from the Bazel package tree.
+#
+# pnpm creates symlinked package trees inside node_modules; Bazel would follow
+# them and discover duplicate packages that mirror the real sources.
+node_modules
+apps/rook/dashboard/node_modules
+apps/rook/dashboard/coverage
+tmp
+# Tool-owned scratch trees (review candidate views, staged snapshots) are copies
+# of the repository. A recursive query would load them as broken duplicate
+# packages, so the Git directory never belongs in the Bazel package tree.
+.git

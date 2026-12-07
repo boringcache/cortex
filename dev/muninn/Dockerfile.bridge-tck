@@ -1,0 +1,12 @@
+FROM python:3.15.2-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928 AS dependencies
+USER 7474:7474
+WORKDIR /tmp
+COPY requirements-bridge.txt /tmp/requirements-bridge.txt
+RUN python -m venv /tmp/venv \
+    && /tmp/venv/bin/pip install --no-cache-dir --require-hashes -r /tmp/requirements-bridge.txt
+
+FROM python:3.15.2-slim@sha256:65a65fc7b30b06cb6df4930fd4650697cb23f4c2698ab81fc87e4b031bc36928
+COPY --from=dependencies /tmp/venv /opt/venv
+USER 7474:7474
+WORKDIR /harness
+ENTRYPOINT ["/opt/venv/bin/python"]

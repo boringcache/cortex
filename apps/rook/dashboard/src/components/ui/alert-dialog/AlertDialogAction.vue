@@ -1,0 +1,20 @@
+<script lang="ts" setup>
+import {reactiveOmit} from "@vueuse/core";
+import type {AlertDialogActionProps} from "reka-ui";
+import {AlertDialogAction} from "reka-ui";
+import type {HTMLAttributes} from "vue";
+import {buttonVariants} from "@/components/ui/button";
+import {cn} from "@/lib/utils";
+
+const props = defineProps<
+  AlertDialogActionProps & { class?: HTMLAttributes["class"] }
+>();
+
+const delegatedProps = reactiveOmit(props, "class");
+</script>
+
+<template>
+  <AlertDialogAction :class="cn(buttonVariants(), props.class)" v-bind="delegatedProps">
+    <slot/>
+  </AlertDialogAction>
+</template>

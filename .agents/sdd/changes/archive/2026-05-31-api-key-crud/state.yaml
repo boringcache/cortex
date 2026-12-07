@@ -1,0 +1,67 @@
+change: api-key-crud
+current_phase: spec
+completed: [ init, explore, propose, spec ]
+next: sdd-archive
+updated: "2026-05-31"
+project: cortex
+
+stack:
+  language: "Rust 1.81+ (toolchain 1.89)"
+  edition: "2021"
+  workspace_root: "Cargo.toml"
+  packages: 15
+  task_runner: just
+  format: "cargo fmt --all"
+  lint: "cargo clippy --workspace --all-targets -- -D warnings"
+  test: "cargo test --workspace --all-features"
+  coverage: "cargo llvm-cov --workspace --html"
+  audit: cargo audit
+  doc: "cargo doc --workspace --no-deps --document-private-items"
+  ci_order: "fmt --check → clippy → check → test → doc → audit"
+  test_pattern: separate test targets (no inline cfg(test) modules)
+
+specs:
+  - file: specs/api-key-domain.md
+    domain: Domain
+    type: Delta
+    requirements: 8
+    scenarios: 5
+  - file: specs/api-key-repository.md
+    domain: Repository
+    type: Delta
+    requirements: 6
+    scenarios: 4
+  - file: specs/api-key-usecases.md
+    domain: Use Cases
+    type: Delta
+    requirements: 7
+    scenarios: 6
+  - file: specs/api-key-transport.md
+    domain: Transport
+    type: Delta
+    requirements: 7
+    scenarios: 5
+  - file: specs/api-key-dashboard.md
+    domain: Dashboard
+    type: New
+    requirements: 10
+    scenarios: 5
+
+gaps:
+  - revoke() method in ApiKeyRepositoryPort
+  - revoke() implementation in SqliteApiKeyRepository
+  - ManageApiKeys::revoke() use case method
+  - ManageApiKeys::delete() to call revoke() (soft delete)
+  - Pagination on list() with limit/offset
+  - Transport revoke_api_key handler
+  - Dashboard API integration (Vue → real API)
+  - Create modal with scopes, tier, expiration
+  - Edit modal for key metadata
+  - Raw key display banner after create
+  - Pagination controls in dashboard
+
+next_steps:
+  - Create openspec/changes/api-key-crud/design.md
+  - Create openspec/changes/api-key-crud/tasks.md
+  - Implement code changes following specs and design
+  - Run tests and verify implementation matches specs

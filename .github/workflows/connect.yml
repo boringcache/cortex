@@ -1,0 +1,52 @@
+name: Connect pilot cache
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  connect:
+    if: github.repository == 'boringcache/cortex' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BORINGCACHE_DEFAULT_WORKSPACE: boringcache/cortex-pilot
+    steps:
+      - name: Install BoringCache 1.52.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/boringcache-bin"
+          bin="$RUNNER_TEMP/boringcache-bin/boringcache"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$bin" \
+            https://github.com/boringcache/cli/releases/download/v1.52.0/boringcache-linux-amd64
+          echo "66b365b6d7172e91a1dd8b1661ecdc8ada8d4d791bdaca77ef5b0863bebea7dd  $bin" | sha256sum --check
+          chmod +x "$bin"
+          "$bin" --version
+          echo "$RUNNER_TEMP/boringcache-bin" >> "$GITHUB_PATH"
+      - name: Start repository enrollment
+        run: |
+          nohup boringcache ci connect --oidc-provider github-actions </dev/null >"$RUNNER_TEMP/enrollment.log" 2>&1 &
+          for _ in {1..30}; do
+            if grep -q 'https://' "$RUNNER_TEMP/enrollment.log"; then
+              cat "$RUNNER_TEMP/enrollment.log"
+              exit 0
+            fi
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/enrollment.log"
+          exit 1
+      - name: Verify repository enrollment
+        run: |
+          for _ in {1..180}; do
+            if boringcache ci run --fail-on-cache-error -- boringcache ci trust --json >"$RUNNER_TEMP/trust.json" 2>/dev/null; then
+              cat "$RUNNER_TEMP/trust.json"
+              exit 0
+            fi
+            sleep 5
+          done
+          exit 1

@@ -1,0 +1,347 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices"
+  ],
+  "timezone": "America/Havana",
+  "schedule": [
+    "* 0-6 * * 1"
+  ],
+  "assignees": [
+    "yacosta738"
+  ],
+  "reviewers": [
+    "team:dbwh",
+    "yacosta738"
+  ],
+  "assignAutomerge": true,
+  "labels": [
+    "area/dependencies"
+  ],
+  "minimumReleaseAge": "14 days",
+  "dependencyDashboard": {
+    "enabled": true,
+    "labels": [
+      "area/ci",
+      "product/shared",
+      "area/dependencies",
+      "type/chore",
+      "dependency-dashboard"
+    ]
+  },
+  "prConcurrentLimit": 8,
+  "prHourlyLimit": 2,
+  "semanticCommits": "enabled",
+  "osvVulnerabilityAlerts": true,
+  "groupSingleUpdates": true,
+  "automergeType": "pr",
+  "automergeStrategy": "squash",
+  "ignoreTests": false,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Keep Cargo version ranges instead of pinning development dependencies from the best-practices preset.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "rangeStrategy": "update-lockfile"
+    },
+    {
+      "description": "Batch and automerge stable JavaScript minor and patch updates after CI.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchCurrentVersion": "!/(^v?0\\.|-)/",
+      "minimumReleaseAge": "14 days",
+      "groupName": "javascript dependencies",
+      "semanticCommitScope": "deps-js",
+      "postUpdateOptions": [
+        "pnpmDedupe"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Review pre-1.0 and prerelease JavaScript updates separately.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchCurrentVersion": "/(^v?0\\.|-)/",
+      "minimumReleaseAge": "14 days",
+      "groupName": "javascript unstable",
+      "semanticCommitScope": "deps-js",
+      "postUpdateOptions": [
+        "pnpmDedupe"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Keep JavaScript pin updates in one manually reviewed batch.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "groupName": "javascript pins",
+      "semanticCommitScope": "deps-js",
+      "postUpdateOptions": [
+        "pnpmDedupe"
+      ],
+      "automerge": false
+    },
+    {
+      "description": "Batch and automerge stable Cargo minor and patch updates after CI.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchCurrentVersion": "!/(^v?0\\.|-)/",
+      "groupName": "rust dependencies",
+      "semanticCommitScope": "deps-rust",
+      "automerge": true
+    },
+    {
+      "description": "Review pre-1.0 and prerelease Cargo updates separately.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "matchCurrentVersion": "/(^v?0\\.|-)/",
+      "groupName": "rust unstable",
+      "semanticCommitScope": "deps-rust",
+      "automerge": false
+    },
+    {
+      "description": "Group Cargo pin/digest updates without automerge.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "pin",
+        "pinDigest",
+        "digest"
+      ],
+      "groupName": "rust pins",
+      "semanticCommitScope": "deps-rust",
+      "automerge": false
+    },
+    {
+      "description": "Group Python requirements updates; do not automerge hashed requirements until verified in CI.",
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin"
+      ],
+      "groupName": "python dependencies",
+      "semanticCommitScope": "deps-python",
+      "automerge": false
+    },
+    {
+      "description": "Automerge grouped non-major GitHub Actions changes after required checks pass.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pinDigest"
+      ],
+      "groupName": "github-actions",
+      "semanticCommitScope": "deps-actions",
+      "addLabels": [
+        "area/ci"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Group Docker changes, but require human review before merging.",
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pinDigest"
+      ],
+      "groupName": "docker",
+      "semanticCommitScope": "deps-docker",
+      "automerge": false
+    },
+    {
+      "description": "Group Bazel upgrades; lockfile regeneration is currently blocked by host-level bazelModDeps restrictions.",
+      "matchManagers": [
+        "bazel-module",
+        "bazelisk"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "bazel dependencies",
+      "semanticCommitScope": "deps-bazel",
+      "automerge": false
+    },
+    {
+      "description": "Review toolchain updates separately.",
+      "matchManagers": [
+        "rust-toolchain"
+      ],
+      "groupName": "rust-toolchain",
+      "semanticCommitScope": "deps-rust",
+      "automerge": false
+    },
+    {
+      "description": "Require Dependency Dashboard approval for all major dependency upgrades.",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "javascript major",
+      "semanticCommitScope": "deps-js"
+    },
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "rust major",
+      "semanticCommitScope": "deps-rust"
+    },
+    {
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "python major",
+      "semanticCommitScope": "deps-python"
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "github-actions major",
+      "semanticCommitScope": "deps-actions",
+      "addLabels": [
+        "area/ci"
+      ]
+    },
+    {
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "docker major",
+      "semanticCommitScope": "deps-docker"
+    },
+    {
+      "matchManagers": [
+        "bazel-module",
+        "bazelisk"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "groupName": "bazel major",
+      "semanticCommitScope": "deps-bazel"
+    },
+    {
+      "description": "Review vendored Secret Service crypto API upgrades together. block-padding 0.4 removes the std feature currently requested by this manifest.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchFileNames": [
+        "third_party/dbus-secret-service/Cargo.toml"
+      ],
+      "matchPackageNames": [
+        "aes",
+        "block-padding",
+        "cbc",
+        "hkdf",
+        "sha2"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "groupName": "vendored secret service crypto",
+      "semanticCommitScope": "deps-rust",
+      "dependencyDashboardApproval": true,
+      "automerge": false
+    },
+    {
+      "description": "The Semgrep gate pins semgrep==1.126.0, which aborts while importing protobuf on Python 3.14 and newer, so the setup-python interpreter must stay on the version that the just ci-semgrep recipe uses. Updating the interpreter requires updating the Semgrep pin in the same review.",
+      "matchDatasources": [
+        "python-version"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "TypeScript 7 removed the typescript/lib/tsc export that vue-tsc resolves, so the dashboard type-check and build fail. Remove this rule once vue-tsc supports TypeScript 7.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "typescript"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "pnpm trustPolicy no-downgrade rejects lefthook 2.2.2 as a possible package takeover, so the lockfile cannot be regenerated. Remove this rule once the package restores its trust evidence.",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "lefthook"
+      ],
+      "allowedVersions": "<2.2.2",
+      "minimumReleaseAge": "7 days"
+    }
+  ]
+}
