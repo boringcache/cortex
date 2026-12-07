@@ -1,0 +1,718 @@
+name: Cortex cache pilot
+run-name: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || format('Cold cache {0}', inputs.arm) }}
+'on':
+  workflow_dispatch:
+    inputs:
+      arm:
+        type: choice
+        options:
+        - both
+        - github
+        - boringcache
+        default: both
+  pull_request:
+    branches:
+    - main
+    types:
+    - opened
+    - reopened
+    - synchronize
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+jobs:
+  build-dashboard:
+    name: Build Dashboard
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Validate single authoritative workspace
+      run: test ! -f apps/rook/dashboard/pnpm-workspace.yaml && test ! -f apps/rook/dashboard/pnpm-lock.yaml
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+        cache: pnpm
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+    - name: Build dashboard
+      run: pnpm --filter @dallay/rook-dashboard run build
+    - name: Upload dashboard dist
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+        retention-days: 1
+  github-bazel:
+    name: github / Bazel tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+    - name: Install Linux Secret Service build dependencies
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: bazel-contrib/setup-bazel@e1614ab8b64f375e8e1d6885bc7d47f72e8bd0b1
+      with:
+        bazelisk-cache: true
+    - name: Restore Bazel repository cache
+      id: bazel-repository-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/cortex/bazel-repository
+        key: bazel-repository-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*', 'Cargo*.lock',
+          'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+    - name: Restore Bazel disk cache
+      id: bazel-disk-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      env:
+        CACHE_PREFIX: bazel-disk-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', '.bazelrc', 'rust-toolchain.toml',
+          'MODULE.bazel*', 'Cargo*.lock', 'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+      with:
+        path: ~/.cache/cortex/bazel-disk
+        key: ${{ env.CACHE_PREFIX }}-${{ github.sha }}
+        restore-keys: ${{ env.CACHE_PREFIX }}-
+    - name: Verify Bazel lockfiles (read-only)
+      id: lockfiles
+      shell: bash
+      run: |
+        bash dev/bazel/sync_lockfiles.sh --check 2>&1 | tee "$RUNNER_TEMP/bazel-lockfile-check.log"
+    - name: Run Bazel tooling tests
+      run: python3 -m unittest dev.bazel.test_check_inventory dev.bazel.test_generate_build_files dev.bazel.test_sync_lockfiles
+    - name: Check generated Bazel files
+      run: python3 dev/bazel/generate_build_files.py --check
+    - name: Check Bazel inventory
+      run: python3 dev/bazel/check_inventory.py
+    - name: Run Bazel test suite
+      id: bazel-tests
+      run: bazel test //... --lockfile_mode=update --nocache_test_results --test_output=errors --profile=pilot-bazel-profile.gz
+        --build_event_json_file=pilot-bazel-events.json
+    - name: Retain Bazel diagnostics
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: bazel-diagnostics-github
+        path: |
+          ${{ runner.temp }}/bazel-lockfile-check.log
+          pilot-bazel-profile.gz
+          pilot-bazel-events.json
+        retention-days: 7
+    - name: Save Bazel repository cache on main
+      if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.bazel-repository-cache.outputs.cache-hit
+        != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/cortex/bazel-repository
+        key: ${{ steps.bazel-repository-cache.outputs.cache-primary-key }}
+    - name: Save Bazel disk cache on main
+      if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.bazel-disk-cache.outputs.cache-hit
+        != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/cortex/bazel-disk
+        key: ${{ steps.bazel-disk-cache.outputs.cache-primary-key }}
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    permissions:
+      contents: read
+  github-clippy:
+    name: github / Clippy
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+      with:
+        components: clippy
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+      with:
+        save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    - name: Run Clippy
+      run: cargo clippy --workspace --all-targets -- -D warnings
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+  github-check:
+    name: github / Check
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+      with:
+        save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    - name: Enforce Huginn architecture boundaries
+      run: python3 .github/scripts/check-huginn-architecture.py
+    - name: Enforce workspace dependency inheritance
+      run: python3 .github/scripts/check-workspace-deps.py
+    - name: Enforce repository invariants
+      run: python3 .github/scripts/check-repo-invariants.py
+    - name: Enforce Rook architecture boundaries
+      run: python3 .github/scripts/check-rook-architecture.py
+    - name: Check workspace
+      run: cargo check --workspace
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+  github-test:
+    name: github / Test (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+      with:
+        tool: nextest@0.9.151
+    - name: Cache cargo
+      uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4
+      with:
+        save-if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    - name: Compile nextest suites
+      run: cargo nextest run --workspace --all-features --profile ci --exclude muninn-c1-exporter --exclude muninn-providers --exclude
+        muninn --no-run
+    - name: Run unit and integration tests
+      run: cargo nextest run --workspace --all-features --profile ci --exclude muninn-c1-exporter --exclude muninn-providers --exclude
+        muninn
+    - name: Compile default-feature Muninn tests
+      run: cargo test --locked -p muninn-providers -p muninn --no-run
+    - name: Run default-feature Muninn tests
+      run: cargo test --locked -p muninn-providers -p muninn
+    - name: Run doctests
+      if: ${{ !cancelled() }}
+      run: cargo test --workspace --all-features --doc
+    - name: Retain Rust JUnit report artifact
+      if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: junit-rust-github
+        path: target/nextest/ci/junit.xml
+        retention-days: 7
+      continue-on-error: true
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+  github-e2e:
+    name: github / E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+        cache: pnpm
+    - name: Install dashboard dependencies
+      run: pnpm install --filter @dallay/rook-dashboard --frozen-lockfile
+    - name: Install Playwright browsers
+      working-directory: apps/rook/dashboard
+      run: pnpm exec playwright install --with-deps
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+    - name: Build E2E Docker image
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      with:
+        context: .
+        file: Dockerfile.dev
+        tags: rook:e2e-api-keys
+        load: true
+        cache-from: type=gha,scope=rook-e2e-api-keys
+        cache-to: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'type=gha,scope=rook-e2e-api-keys,mode=max,ignore-error=true'
+          || '' }}
+    - name: Verify E2E image was loaded
+      run: docker image inspect rook:e2e-api-keys --format '{{.Id}} {{.Os}}/{{.Architecture}}'
+    - name: Run E2E tests
+      env:
+        E2E_USE_PREBUILT_IMAGE: '1'
+      run: ./dev/e2e/run-api-keys-e2e.sh --test
+    - name: Cleanup
+      if: always()
+      run: ./dev/e2e/run-api-keys-e2e.sh --cleanup
+    permissions:
+      contents: read
+  boringcache-bazel:
+    name: boringcache / Bazel tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+    - name: Install Linux Secret Service build dependencies
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: bazel-contrib/setup-bazel@e1614ab8b64f375e8e1d6885bc7d47f72e8bd0b1
+      with:
+        bazelisk-cache: true
+    - name: Restore Bazel repository cache
+      id: bazel-repository-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/cortex/bazel-repository
+        key: bazel-repository-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.bazelversion', 'MODULE.bazel*', 'Cargo*.lock',
+          'pnpm-lock.yaml', 'dev/bazel/*.patch') }}
+    - name: Verify Bazel lockfiles (read-only)
+      id: lockfiles
+      shell: bash
+      run: |
+        bash dev/bazel/sync_lockfiles.sh --check 2>&1 | tee "$RUNNER_TEMP/bazel-lockfile-check.log"
+    - name: Run Bazel tooling tests
+      run: python3 -m unittest dev.bazel.test_check_inventory dev.bazel.test_generate_build_files dev.bazel.test_sync_lockfiles
+    - name: Check generated Bazel files
+      run: python3 dev/bazel/generate_build_files.py --check
+    - name: Check Bazel inventory
+      run: python3 dev/bazel/check_inventory.py
+    - name: BoringCache bazel
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: bazel
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+    - name: Retain Bazel diagnostics
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: bazel-diagnostics-boringcache
+        path: |
+          ${{ runner.temp }}/bazel-lockfile-check.log
+          pilot-bazel-profile.gz
+          pilot-bazel-events.json
+        retention-days: 7
+    - name: Save Bazel repository cache on main
+      if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && steps.bazel-repository-cache.outputs.cache-hit
+        != 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/cortex/bazel-repository
+        key: ${{ steps.bazel-repository-cache.outputs.cache-primary-key }}
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      BORINGCACHE_BAZEL_STABLE_HOST_ENV: '0'
+  boringcache-clippy:
+    name: boringcache / Clippy
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+      with:
+        components: clippy
+    - name: BoringCache cargo
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: cargo
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+        cache-profiles: clippy
+    - name: Run Clippy
+      run: cargo clippy --workspace --all-targets -- -D warnings
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+  boringcache-check:
+    name: boringcache / Check
+    runs-on: ubuntu-latest
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+    - name: BoringCache cargo
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: cargo
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+        cache-profiles: check
+    - name: Enforce Huginn architecture boundaries
+      run: python3 .github/scripts/check-huginn-architecture.py
+    - name: Enforce workspace dependency inheritance
+      run: python3 .github/scripts/check-workspace-deps.py
+    - name: Enforce repository invariants
+      run: python3 .github/scripts/check-repo-invariants.py
+    - name: Enforce Rook architecture boundaries
+      run: python3 .github/scripts/check-rook-architecture.py
+    - name: Check workspace
+      run: cargo check --workspace
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: '0'
+  boringcache-test:
+    name: boringcache / Test (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - name: Download dashboard dist
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        name: dashboard-dist
+        path: apps/rook/dashboard/dist
+    - name: Install D-Bus development libraries
+      run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
+    - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+    - name: Install cargo-nextest
+      uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
+      with:
+        tool: nextest@0.9.151
+    - name: BoringCache cargo
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: cargo
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+        cache-profiles: test
+    - name: Compile nextest suites
+      run: cargo nextest run --workspace --all-features --profile ci --exclude muninn-c1-exporter --exclude muninn-providers --exclude
+        muninn --no-run
+    - name: Run unit and integration tests
+      run: cargo nextest run --workspace --all-features --profile ci --exclude muninn-c1-exporter --exclude muninn-providers --exclude
+        muninn
+    - name: Compile default-feature Muninn tests
+      run: cargo test --locked -p muninn-providers -p muninn --no-run
+    - name: Run default-feature Muninn tests
+      run: cargo test --locked -p muninn-providers -p muninn
+    - name: Run doctests
+      if: ${{ !cancelled() }}
+      run: cargo test --workspace --all-features --doc
+    - name: Retain Rust JUnit report artifact
+      if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: junit-rust-boringcache
+        path: target/nextest/ci/junit.xml
+        retention-days: 7
+      continue-on-error: true
+    needs:
+    - build-dashboard
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CARGO_INCREMENTAL: '0'
+  boringcache-e2e:
+    name: boringcache / E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Record runner and source
+      run: |
+        nproc
+        uname -m
+        df -h .
+        git rev-parse HEAD
+        git rev-parse 'HEAD^{tree}'
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+        cache: pnpm
+    - name: Install dashboard dependencies
+      run: pnpm install --filter @dallay/rook-dashboard --frozen-lockfile
+    - name: Install Playwright browsers
+      working-directory: apps/rook/dashboard
+      run: pnpm exec playwright install --with-deps
+    - name: BoringCache docker
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: docker
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+    - name: Verify E2E image was loaded
+      run: docker image inspect rook:e2e-api-keys --format '{{.Id}} {{.Os}}/{{.Architecture}}'
+    - name: Run E2E tests
+      env:
+        E2E_USE_PREBUILT_IMAGE: '1'
+      run: ./dev/e2e/run-api-keys-e2e.sh --test
+    - name: Cleanup
+      if: always()
+      run: ./dev/e2e/run-api-keys-e2e.sh --cleanup
+    permissions:
+      contents: read
+      id-token: write
+  trust:
+    name: BoringCache main and same-repo PR trust
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Create isolated cache probe
+      if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+      run: |
+        mkdir -p .pilot-trust
+        printf '%s\n' 'seed from main' > .pilot-trust/marker
+    - name: BoringCache archive
+      id: boringcache
+      uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
+      with:
+        mode: archive
+        cli-version: v1.52.0
+        trust-policy: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'publish' || 'restore'
+          }}
+        save: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 'on-success' || 'never' }}
+        fail-on-cache-error: 'true'
+        diagnostics: summary
+        cache-profiles: trust-probe
+    - name: Verify PR restores the main probe
+      if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        test "$(cat .pilot-trust/marker)" = 'seed from main'
+        boringcache ci trust --request restore --json | jq -e '.resolved == "restore" and .write_allowed == false'
+    - name: Verify the PR session denies stage and publish
+      if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      run: |
+        printf '%s
+        ' 'PR write probe' > .pilot-trust/marker
+        for policy in stage publish; do
+          boringcache ci trust --request "$policy" --json | jq -e '.write_allowed == false'
+          flags=()
+          if [[ "$policy" == stage ]]; then flags+=(--stage); fi
+          if boringcache save boringcache/cortex-pilot --no-git --no-platform --force --fail-on-cache-error "${flags[@]}" --entry cortex-20261207-trust:.pilot-trust >"$RUNNER_TEMP/denial.log" 2>&1; then
+            printf '%s
+        ' "The PR session allowed $policy" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/denial.log"
+          grep -Ei 'restore.only|forbidden|permission.*(denied|missing)|not allowed|403' "$RUNNER_TEMP/denial.log"
+        done
+  fork-isolation:
+    name: Cross-fork cold-safe check
+    if: ${{ github.repository == 'boringcache/cortex' && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      != github.repository) }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Confirm no OIDC or BoringCache credentials
+      run: |
+        test -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}"
+        test -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}"
+        test -z "${BORINGCACHE_RESTORE_TOKEN:-}"
+        test -z "${BORINGCACHE_SAVE_TOKEN:-}"
+        test -z "${BORINGCACHE_CI_BROKER_FILE:-}"
+        git config --local --get-regexp 'http\..*\.extraheader' && exit 1
+        printf '%s
+        ' 'Fork job did not receive an OIDC request or BoringCache session.'
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 26
+    - name: Run dependency install without shared cache
+      run: pnpm install --frozen-lockfile --filter @dallay/rook-dashboard

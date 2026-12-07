@@ -1,0 +1,65 @@
+workspace = "boringcache/cortex-pilot"
+
+[adapters.bazel]
+tag = "cortex-20261207-bazel"
+no-platform = true
+no-git = true
+command = ["bazel", "test", "//...", "--lockfile_mode=update", "--nocache_test_results", "--test_output=errors", "--disk_cache=", "--profile=pilot-bazel-profile.gz", "--build_event_json_file=pilot-bazel-events.json"]
+
+[adapters.docker]
+tag = "cortex-20261207-e2e"
+no-platform = true
+no-git = true
+command = ["docker", "buildx", "build", "--progress", "plain", "--load", "--tag", "rook:e2e-api-keys", "--file", "Dockerfile.dev", "."]
+
+[adapters.cargo]
+compiler-cache = "sccache"
+target-budget = "8GiB"
+no-platform = true
+no-git = true
+
+[adapters.sccache]
+tag = "cortex-20261207-sccache"
+no-platform = true
+no-git = true
+
+[entries.cargo-registry-cache]
+tag = "cortex-20261207-cargo-registry-cache"
+
+[entries.cargo-registry-index]
+tag = "cortex-20261207-cargo-registry-index"
+
+[entries.cargo-git-db]
+tag = "cortex-20261207-cargo-git-db"
+
+[entries.clippy-target]
+kind = "cargo-target"
+tag = "cortex-20261207-clippy-target"
+path = "target"
+
+[entries.check-target]
+kind = "cargo-target"
+tag = "cortex-20261207-check-target"
+path = "target"
+
+[entries.test-target]
+kind = "cargo-target"
+tag = "cortex-20261207-test-target"
+path = "target"
+
+[profiles.clippy]
+entries = ["cargo-registry-cache", "cargo-registry-index", "cargo-git-db", "clippy-target"]
+
+[profiles.check]
+entries = ["cargo-registry-cache", "cargo-registry-index", "cargo-git-db", "check-target"]
+
+[profiles.test]
+entries = ["cargo-registry-cache", "cargo-registry-index", "cargo-git-db", "test-target"]
+
+[entries.pilot-trust]
+tag = "cortex-20261207-trust"
+path = ".pilot-trust"
+no-platform = true
+
+[profiles.trust-probe]
+entries = ["pilot-trust"]
