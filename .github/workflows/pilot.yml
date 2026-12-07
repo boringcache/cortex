@@ -1,5 +1,6 @@
 name: Cortex cache pilot
-run-name: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || format('Cold cache {0}', inputs.arm) }}
+run-name: ${{ github.event_name == 'pull_request' && github.event.pull_request.title || format('Cold cache {0} / {1}', inputs.arm,
+  inputs.lane) }}
 'on':
   workflow_dispatch:
     inputs:
@@ -10,6 +11,15 @@ run-name: ${{ github.event_name == 'pull_request' && github.event.pull_request.t
         - github
         - boringcache
         default: both
+      lane:
+        type: choice
+        options:
+        - all
+        - bazel
+        - cargo
+        - e2e
+        - trust
+        default: all
   pull_request:
     branches:
     - main
@@ -26,8 +36,9 @@ jobs:
   build-dashboard:
     name: Build Dashboard
     runs-on: ubuntu-latest
-    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
+    if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+      && (inputs.lane == 'all' || inputs.lane == 'cargo')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
+      == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -130,16 +141,16 @@ jobs:
         path: ~/.cache/cortex/bazel-disk
         key: ${{ steps.bazel-disk-cache.outputs.cache-primary-key }}
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'github' || inputs.arm == 'both') && (inputs.lane == 'bazel' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     permissions:
       contents: read
   github-clippy:
     name: github / Clippy
     runs-on: ubuntu-latest
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'github' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -178,8 +189,8 @@ jobs:
     name: github / Check
     runs-on: ubuntu-latest
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'github' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -225,8 +236,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'github' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -286,8 +297,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'github' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'github' || inputs.arm == 'both') && (inputs.lane == 'e2e' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -403,8 +414,8 @@ jobs:
         path: ~/.cache/cortex/bazel-repository
         key: ${{ steps.bazel-repository-cache.outputs.cache-primary-key }}
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'bazel' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     permissions:
       contents: read
       id-token: write
@@ -414,8 +425,8 @@ jobs:
     name: boringcache / Clippy
     runs-on: ubuntu-latest
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -437,6 +448,10 @@ jobs:
     - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
       with:
         components: clippy
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+      with:
+        version: v0.20.1
     - name: BoringCache cargo
       id: boringcache
       uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
@@ -463,8 +478,8 @@ jobs:
     name: boringcache / Check
     runs-on: ubuntu-latest
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -484,6 +499,10 @@ jobs:
     - name: Install D-Bus development libraries
       run: sudo apt-get update && sudo apt-get install --yes libdbus-1-dev pkg-config
     - uses: dtolnay/rust-toolchain@dd44c20b1206a46e25fba8503d5d7c9a33bd355a
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+      with:
+        version: v0.20.1
     - name: BoringCache cargo
       id: boringcache
       uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
@@ -519,8 +538,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'cargo' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -544,6 +563,10 @@ jobs:
       uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39
       with:
         tool: nextest@0.9.151
+    - name: Install sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
+      with:
+        version: v0.20.1
     - name: BoringCache cargo
       id: boringcache
       uses: boringcache/one@e5bb34e0f6019a91d3d62264892585cb7fd4b211
@@ -567,7 +590,7 @@ jobs:
     - name: Run default-feature Muninn tests
       run: cargo test --locked -p muninn-providers -p muninn
     - name: Run doctests
-      if: ${{ !cancelled() }}
+      if: ${{ !cancelled() && steps.boringcache.outcome == 'success' }}
       run: cargo test --workspace --all-features --doc
     - name: Retain Rust JUnit report artifact
       if: ${{ !cancelled() && hashFiles('target/nextest/ci/junit.xml') != '' }}
@@ -589,8 +612,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'e2e' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -638,8 +661,8 @@ jobs:
   trust:
     name: BoringCache main and same-repo PR trust
     if: ${{ github.repository == 'boringcache/cortex' && ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-      && (inputs.arm == 'boringcache' || inputs.arm == 'both')) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name
-      == github.repository)) }}
+      && (inputs.arm == 'boringcache' || inputs.arm == 'both') && (inputs.lane == 'trust' || inputs.lane == 'all')) || (github.event_name
+      == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -707,7 +730,7 @@ jobs:
         test -z "${BORINGCACHE_RESTORE_TOKEN:-}"
         test -z "${BORINGCACHE_SAVE_TOKEN:-}"
         test -z "${BORINGCACHE_CI_BROKER_FILE:-}"
-        git config --local --get-regexp 'http\..*\.extraheader' && exit 1
+        git config --local --get-regexp 'http[.].*[.]extraheader' && exit 1
         printf '%s
         ' 'Fork job did not receive an OIDC request or BoringCache session.'
     - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
