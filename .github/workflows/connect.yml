@@ -2,6 +2,11 @@ name: Connect pilot cache
 
 on:
   workflow_dispatch:
+    inputs:
+      recipient:
+        description: Base64-encoded public certificate for the enrollment instructions
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -28,23 +33,39 @@ jobs:
           chmod +x "$bin"
           "$bin" --version
           echo "$RUNNER_TEMP/boringcache-bin" >> "$GITHUB_PATH"
-      - name: Start repository enrollment
+      - name: Encrypt repository enrollment instructions
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
         run: |
-          nohup boringcache ci connect --oidc-provider github-actions </dev/null >"$RUNNER_TEMP/enrollment.log" 2>&1 &
+          printf '%s' "$RECIPIENT" | base64 --decode > "$RUNNER_TEMP/enrollment.pem"
+          # shellcheck disable=SC2016
+          nohup bash -c '
+            boringcache ci connect --oidc-provider github-actions
+            printf "%s\n" "$?" > "$RUNNER_TEMP/enrollment.status"
+          ' </dev/null > "$RUNNER_TEMP/enrollment.log" 2>&1 &
           for _ in {1..30}; do
-            if grep -q 'https://' "$RUNNER_TEMP/enrollment.log"; then
-              cat "$RUNNER_TEMP/enrollment.log"
-              exit 0
+            if grep -q 'https://boringcache.com/' "$RUNNER_TEMP/enrollment.log" || test -f "$RUNNER_TEMP/enrollment.status"; then
+              break
             fi
             sleep 1
           done
-          cat "$RUNNER_TEMP/enrollment.log"
-          exit 1
+          sleep 1
+          openssl cms -encrypt -binary -aes256 -in "$RUNNER_TEMP/enrollment.log" \
+            -out "$RUNNER_TEMP/enrollment.der" -outform DER "$RUNNER_TEMP/enrollment.pem"
+      - name: Upload encrypted enrollment instructions
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: enrollment-instructions
+          path: ${{ runner.temp }}/enrollment.der
+          retention-days: 1
+          if-no-files-found: error
       - name: Verify repository enrollment
         run: |
-          for _ in {1..180}; do
-            if boringcache ci run --fail-on-cache-error -- boringcache ci trust --json >"$RUNNER_TEMP/trust.json" 2>/dev/null; then
-              cat "$RUNNER_TEMP/trust.json"
+          for _ in {1..150}; do
+            if test -f "$RUNNER_TEMP/enrollment.status"; then
+              test "$(cat "$RUNNER_TEMP/enrollment.status")" = 0
+              boringcache ci run --fail-on-cache-error -- boringcache ci trust --request publish --json \
+                | jq -e '{resolved, write_allowed} | select(.resolved == "publish" and .write_allowed)'
               exit 0
             fi
             sleep 5
