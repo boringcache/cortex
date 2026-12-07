@@ -36,7 +36,7 @@ where
     )
     .await
     .inspect_err(|e| {
-        tracing::warn!(error = %e, "startup usage retention sweep failed — continuing without it");
+        tracing::warn!(error = %e, "could not remove expired usage records at startup");
     })
     .unwrap_or(0);
     if startup_deleted > 0 {
